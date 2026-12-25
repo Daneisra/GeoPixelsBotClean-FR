@@ -1,5 +1,14 @@
 # Historique des versions
 
+## 1.1.18 · 2026-12-25
+
+- Audit du client public GeoPixels et vérification des tarifs, de la palette et des ressources du compte.
+- Diagnostic des transactions en attente avec statut HTTP, heure de lecture, prix et valeurs avant, attendues et observées.
+- Vérification manuelle sans nouvel achat et rapprochement explicite lorsque les preuves le permettent. Préservation des transactions incertaines, du budget cumulé et des réglages.
+- Journalisation locale des résultats des achats et des rapprochements. Verrouillage des achats manuels du userscript pendant une transaction incertaine et respect du délai de refus.
+- Contrôle de l’identité lors de la lecture du compte et confirmation des recharges à partir de l’énergie déclarée par le serveur.
+- Huit tests supplémentaires couvrant les transactions incertaines, les refus, le stockage et les changements de compte. Vérification du panneau dans un navigateur avec des données fictives.
+
 ## 1.1.17 · 2026-11-26
 
 - Dix stratégies de dessin comprenant quatre directions, deux ordres radiaux, les contours, le regroupement par couleur, la priorité intelligente et l’ordre aléatoire.

@@ -1,6 +1,6 @@
 # GeoPixelsBotClean-FR
 
-Version française de GhostPixel Bot Clean pour GeoPixels. La version **1.1.17** construit et surveille les images fantômes, suit leur progression et aide à gérer les couleurs et l’énergie. Le script Tampermonkey fonctionne sans serveur supplémentaire. Voir l’[historique des versions](CHANGELOG.md).
+Version française de GhostPixel Bot Clean pour GeoPixels. La version **1.1.18** construit et surveille les images fantômes, suit leur progression et aide à gérer les couleurs et l’énergie. Le script Tampermonkey fonctionne sans serveur supplémentaire. Voir l’[historique des versions](CHANGELOG.md).
 
 ## Installation
 
@@ -69,7 +69,24 @@ Dans **Améliorations automatiques**, cochez les achats souhaités et remontez l
 
 Le script lit les tarifs affichés dans la [boutique GeoPixels](https://geopixels.net/) et les données du compte. Il achète une unité à la fois. La vitesse s’arrête au minimum affiché. Pour les couleurs, il tient compte des déblocages gratuits du profil et vérifie sur la carte qu’au moins un pixel sélectionné en a besoin. La recharge de 20 points peut dépasser la capacité lorsque GeoPixels le permet. L’automatisation dépense uniquement les Pixels du jeu.
 
-Le panneau affiche le solde lu, l’ordre actif, le prochain achat, les dépenses confirmées et les blocages. Une confirmation exige une réponse HTTP 200 puis la vérification du débit et de l’amélioration. Une tentative sans confirmation reste en suspens après un rechargement. Si le serveur a renvoyé HTTP 200, une lecture ultérieure du compte peut encore confirmer l’achat. Si la boutique ne fournit plus de tarif lisible ou si le navigateur ne fournit pas le verrou inter-onglets, les achats automatiques sont suspendus. Pour que la vérification des débits reste fiable, effectuez les achats manuels après l’arrêt de la peinture.
+Le panneau affiche le solde lu, l’ordre actif, le prochain achat, les dépenses confirmées et les blocages. Une confirmation automatique exige une réponse HTTP 200, le débit exact en Pixels et l’effet attendu sur le compte. Pour une recharge, la vérification utilise l’énergie déclarée par le serveur. Une tentative incertaine reste en suspens après rechargement et bloque les achats du userscript, y compris les boutons d’achat manuel.
+
+#### Vérifier une transaction suspendue
+
+1. Ouvrez **Améliorations automatiques**. Le diagnostic indique le type d’achat, le prix enregistré, le statut HTTP connu, le solde et l’amélioration avant l’envoi, attendus et observés.
+2. Cliquez sur **Vérifier la transaction** pour relire le compte, même lorsque la peinture ou les achats automatiques sont arrêtés. Si le débit et l’effet sont confirmés, le journal enregistre la dépense.
+3. Si **Confirmer l’achat vérifié** apparaît, les observations permettent un rapprochement manuel. Avec une réponse HTTP 200, une capacité, une vitesse ou une couleur compatible peut être rapprochée malgré un solde divergent. Lorsque la réponse a été perdue, un débit exact et un effet durable exact sont requis. Confirmez uniquement si vous avez vérifié que cette transaction précise a bien abouti.
+4. Si les preuves restent insuffisantes, l’achat reste enregistré en attente. Un refus HTTP connu et une recharge déjà consommée peuvent nécessiter une vérification auprès de GeoPixels.
+
+Les deux boutons effectuent une lecture du compte et n’envoient aucun achat. La dépense rapprochée est comptabilisée une seule fois sous le verrou inter-onglets. Les dépenses cumulées et les transactions en attente des versions précédentes sont conservées. À partir de la v1.1.18, le journal local conserve également le détail des transactions résolues, leur mode de confirmation et les observations utilisées. Le dernier résultat est visible dans le panneau. Le journal reste dans le stockage du navigateur, par compte. Une erreur de lecture ou d’écriture du journal suspend les achats.
+
+Si la boutique ne fournit plus de tarif lisible ou si le navigateur ne fournit pas le verrou inter-onglets, les achats automatiques sont suspendus. Effectuez les achats dans la boutique native après l’arrêt de la peinture et la résolution de toute transaction en attente. Les achats effectués directement sur le site peuvent modifier les données pendant la vérification.
+
+#### Audit du client public au 25 décembre 2026
+
+Le [client principal](https://geopixels.net/js/index.js?c=19) et le [module du profil](https://geopixels.net/js/userProfile.js?c=5) utilisent toujours les données du compte `pixels` (cinq unités internes par Pixel), `colors`, `energy`, `maxEnergy`, `energyRate` et `checkedTick`. La boutique publique affiche toujours 50 Pixels pour +5 de capacité, 10 pour +20 d’énergie, 500 pour −1 seconde jusqu’à 15 secondes et 100 par couleur payante. Le décompte de couleurs gratuites reste fondé sur 35 entrées, transparence comprise. L’événement hivernal ajoute une couche avec une énergie indépendante.
+
+Le client public traite HTTP 200 comme un achat favorable, puis resynchronise le compte. Les lectures publiques examinées ne fournissent pas de reçu individuel exploitable pour les achats automatiques. Une divergence du solde après des gains ou d’autres dépenses, une évolution des améliorations ou une réponse réseau perdue peuvent donc maintenir le journal en attente. La transaction réelle à l’origine du blocage signalé ne peut être identifiée qu’avec les données locales du compte. Les tests simulent les achats et les erreurs réseau sans effectuer d’achat réel.
 
 Les tests locaux se lancent avec `node --test tests/energy.test.cjs`. Ils simulent GeoPixels et Tampermonkey, y compris les réponses réseau et les achats, en utilisant uniquement des comptes fictifs.
 

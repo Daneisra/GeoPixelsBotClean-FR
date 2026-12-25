@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         GhostPixel Bot Clean
 // @namespace    https://github.com/Fox3225/GeoPixelsBotClean
-// @version      1.1.17
+// @version      1.1.18
 // @description  Script GeoPixels pour peindre des images fantômes, synchroniser la progression, recevoir une notification de fin, gérer les priorités de couleurs, acheter les couleurs manquantes et augmenter la capacité d’énergie.
 // @author       Fox3225 + Codex
 // @match        https://geopixels.net/*
@@ -22,7 +22,7 @@
 	"use strict";
 
 	const win = typeof unsafeWindow !== "undefined" ? unsafeWindow : window;
-	const VERSION = "1.1.17";
+	const VERSION = "1.1.18";
 	const ACCOUNT_MONITOR_URL = "http://127.0.0.1:47631/connect";
 	const TILE_SIZE = 1000;
 	const TILE_BATCH_SIZE = 9;
@@ -139,7 +139,8 @@
 	let completionNotificationSent = false;
 	let hadPendingTargets = false;
 	let purchaseInFlight = false;
-	const autoPurchases = { balance: null, spent: 0, next: "", message: "", retryAt: 0 };
+	const autoPurchases = { balance: null, spent: 0, next: "", message: "", retryAt: 0,
+		accountId: null, diagnostic: null, lastTransaction: "", verifying: false };
 	const purchaseEvents = [];
 	const paletteView = { image: null, histogram: null, page: 0, request: 0, timer: null, accountId: null };
 	const ui = {};
@@ -510,7 +511,11 @@
 								const text = await response.text().catch(() => "");
 								let data = null;
 								try { data = JSON.parse(text); } catch {}
-								if (response.ok && data) applyUserData(data);
+								const currentAuth = authPayload();
+								const validProfile = data && typeof data === "object" && !Array.isArray(data) &&
+									(data.id == null || Number(data.id) === auth.UserId);
+								if (response.ok && validProfile && currentAuth.UserId === auth.UserId &&
+									currentAuth.Token === auth.Token) applyUserData(data);
 								return {
 									ok: response.ok,
 									status: response.status,
@@ -1133,7 +1138,7 @@
 				accountId, status: "unavailable", source: null, format: null, native: native.state, httpStatus: null,
 				reason: "Connectez-vous à GeoPixels, puis cliquez sur Actualiser.",
 			});
-			return { status: 401 };
+			return { status: 401, reason: "Connectez-vous à GeoPixels, puis cliquez sur Actualiser." };
 		}
 		const previousProfile = readGlobal("userData");
 		if (showLoading || !accountColors) observeNativePalette(accountId);
@@ -1168,7 +1173,7 @@
 					accountId, status: "unavailable", source: null, format: null, native: null, httpStatus: null,
 					reason: "Le compte a changé. Cliquez sur Actualiser.",
 				});
-				return { status: 0 };
+				return { status: 0, reason: "Le compte a changé pendant la lecture." };
 			}
 			const validObject = result.data && typeof result.data === "object" && !Array.isArray(result.data);
 			const matchingId = result.data?.id == null || normalizeUserId(result.data.id) === accountId;
@@ -1180,12 +1185,13 @@
 			return {
 				status: result.status,
 				retryAfter: result.retryAfter,
+				reason,
 				data,
 				energy: energyFromUserData(data, result.serverDate),
 			};
 		} catch {
 			reportAccountPalette(accountId, sequence, null, null, previousProfile, "La requête de lecture du compte a échoué.");
-			return { status: 0 };
+			return { status: 0, reason: "La requête de lecture du compte a échoué." };
 		}
 	}
 
@@ -1479,13 +1485,32 @@
 	}
 
 	async function callPagePurchase(type, amount, accountId = null) {
-		if (purchaseInFlight) return { ok: false, notSent: true };
-		purchaseInFlight = true;
-		try {
-			return await dispatchPurchase(type, amount, accountId);
-		} finally {
-			purchaseInFlight = false;
-		}
+		const send = async () => {
+			if (purchaseInFlight) return { ok: false, notSent: true };
+			purchaseInFlight = true;
+			try {
+				return await dispatchPurchase(type, amount, accountId);
+			} finally {
+				purchaseInFlight = false;
+			}
+		};
+		// Les achats automatiques détiennent déjà ce verrou.
+		if (accountId !== null) return send();
+		const manualAccount = getAuthPayload().userId;
+		if (!(manualAccount > 0)) return send();
+		const checkAndSend = () => {
+			if (getAuthPayload().userId !== manualAccount) throw new Error("Le compte GeoPixels a changé.");
+			const ledger = readAutomaticPurchaseLedger(manualAccount);
+			if (ledger.pending) throw new Error("Un achat reste à vérifier dans Améliorations automatiques.");
+			if (Date.now() < (ledger.retryAt || 0)) throw new Error("Attendez la fin du délai imposé par GeoPixels.");
+			return send();
+		};
+		const locks = window.navigator?.locks;
+		if (!locks) return checkAndSend();
+		return locks.request(automaticPurchaseLedgerKey(manualAccount), { ifAvailable: true }, (lock) => {
+			if (!lock) throw new Error("Un achat ou une vérification est déjà en cours.");
+			return checkAndSend();
+		});
 	}
 
 	async function dispatchPurchase(type, amount, accountId) {
@@ -1947,24 +1972,51 @@
 		return JSON.stringify(loadSettings().automaticPurchases) === JSON.stringify(config);
 	}
 
+	function purchaseLedgerStorage() {
+		// Une erreur de lecture du stockage ne signifie pas que le journal est vide.
+		return win.localStorage || localStorage;
+	}
+
 	function readAutomaticPurchaseLedger(accountId) {
-		const raw = storageGet(automaticPurchaseLedgerKey(accountId));
-		const ledger = JSON.parse(raw ?? '{"spent":0,"pending":null}');
-		if (!Number.isSafeInteger(ledger?.spent) || ledger.spent < 0) throw new Error("Historique des achats illisible.");
+		let ledger;
+		try {
+			const raw = purchaseLedgerStorage().getItem(automaticPurchaseLedgerKey(accountId));
+			ledger = JSON.parse(raw ?? '{"spent":0,"pending":null}');
+		} catch {
+			throw new Error("Historique des achats illisible. Journal conservé.");
+		}
+		if (!Number.isSafeInteger(ledger?.spent) || ledger.spent < 0 ||
+			(ledger.history != null && !Array.isArray(ledger.history))) throw new Error("Historique des achats illisible.");
+		const pending = ledger.pending;
+		if (pending != null && (!Object.hasOwn(AUTO_UPGRADES, pending.type) ||
+			!Number.isSafeInteger(pending.balance) || pending.balance < 0 ||
+			!Number.isSafeInteger(pending.cost * 5) || !Number.isInteger(pending.cost) || pending.cost < 0 || pending.cost * 5 > pending.balance ||
+			(pending.type === "ExtraColor" ? !Number.isInteger(pending.amount) || pending.amount < 0 || pending.amount > 0xFFFFFF
+				: pending.amount !== 1 || !Number.isSafeInteger(pending.before) || pending.before < 0))) {
+			throw new Error("Transaction en attente illisible. Historique conservé.");
+		}
 		return ledger;
 	}
 
 	function writeAutomaticPurchaseLedger(accountId, ledger) {
 		const key = automaticPurchaseLedgerKey(accountId);
 		const value = JSON.stringify(ledger);
-		storageSet(key, value);
-		if (storageGet(key) !== value) throw new Error("Impossible d’enregistrer l’achat dans le navigateur.");
+		try {
+			const storage = purchaseLedgerStorage();
+			storage.setItem(key, value);
+			if (storage.getItem(key) === value) return;
+		} catch {}
+		throw new Error("Impossible d’enregistrer l’achat dans le navigateur.");
+	}
+
+	function accountInteger(value) {
+		if (typeof value !== "number" && (typeof value !== "string" || !/^\d+$/.test(value.trim()))) return null;
+		const number = Number(value);
+		return Number.isSafeInteger(number) && number >= 0 ? number : null;
 	}
 
 	function automaticBalance(data) {
-		if (data?.pixels == null || data.pixels === "") return null;
-		const balance = Number(data.pixels);
-		return Number.isSafeInteger(balance) && balance >= 0 ? balance : null;
+		return accountInteger(data?.pixels);
 	}
 
 	function normalizeAccountColors(raw) {
@@ -2007,42 +2059,198 @@
 		renderAutomaticPurchases();
 	}
 
-	function confirmAutomaticPurchase(pending, reading) {
-		if (pending.accepted !== true) return false;
-		if (automaticBalance(reading.data) !== pending.balance - pending.cost * 5) return false;
-		const energy = reading.energy;
+	function pendingPurchaseObservation(pending, reading) {
+		const balance = automaticBalance(reading?.data);
+		const expectedBalance = pending.balance - pending.cost * 5;
+		let expected, observed, exactEffect, durableEffect;
 		switch (pending.type) {
-			case "FasterRecharge": return energy?.rate === pending.before - 1;
-			case "EnergyCapacity": return energy?.capacity === pending.before + 5;
-			case "Energy": return energy != null && energy.current >= pending.before + 20;
-			case "ExtraColor": return accountPalette(reading.data)?.has(pending.amount) === true;
-			default: return false;
+			case "FasterRecharge":
+				expected = pending.before - 1;
+				observed = accountInteger(reading?.data?.energyRate);
+				exactEffect = observed === expected;
+				durableEffect = observed !== null && observed > 0 && observed <= expected;
+				break;
+			case "EnergyCapacity":
+				expected = pending.before + 5;
+				observed = accountInteger(reading?.data?.maxEnergy);
+				exactEffect = observed === expected;
+				durableEffect = observed !== null && observed >= expected;
+				break;
+			case "Energy":
+				expected = pending.before + 20;
+				// Seule l’énergie déclarée par le serveur peut justifier un achat.
+				observed = accountInteger(reading?.data?.energy);
+				exactEffect = observed !== null && observed >= expected;
+				durableEffect = false;
+				break;
+			case "ExtraColor": {
+				expected = true;
+				const palette = accountPalette(reading?.data);
+				observed = palette ? palette.has(pending.amount) : null;
+				exactEffect = observed === true;
+				durableEffect = exactEffect;
+				break;
+			}
 		}
+		const exactDebit = balance !== null && balance === expectedBalance;
+		const accepted = pending.accepted === true && (pending.httpStatus == null || pending.httpStatus === 200);
+		const unknownResponse = pending.accepted !== true && (pending.httpStatus == null || pending.httpStatus === 0);
+		return {
+			balance, expectedBalance, expected, observed, exactDebit, exactEffect, durableEffect,
+			status: reading?.status ?? null,
+			readReason: reading?.reason ?? null,
+			observedAt: reading ? Date.now() : null,
+			confirmable: accepted && exactDebit && exactEffect,
+			// Une réponse perdue requiert à la fois un débit exact, un effet durable et une attestation.
+			manual: balance !== null && durableEffect && (accepted || (unknownResponse && exactDebit && exactEffect)),
+		};
 	}
 
-	function recordAutomaticPurchase(accountId, ledger) {
+	function confirmAutomaticPurchase(pending, reading) {
+		return pendingPurchaseObservation(pending, reading).confirmable;
+	}
+
+	function purchaseLabel(pending) {
+		return pending.type === "ExtraColor" ? "Couleur " + colorHex(pending.amount) : AUTO_UPGRADES[pending.type].label;
+	}
+
+	function purchaseDiagnostic(pending, reading) {
+		const observation = pendingPurchaseObservation(pending, reading);
+		const money = (value) => value === null ? "inconnu" : numberFormat.format(value / 5) + " Pixels";
+		const value = (amount) => amount === null ? "inconnu" : typeof amount === "boolean"
+			? (amount ? "débloquée" : "absente") : numberFormat.format(amount) + (pending.type === "FasterRecharge" ? " s" : "");
+		const http = pending.httpStatus || (pending.accepted === true ? 200 : null);
+		const before = pending.type === "ExtraColor" ? false : pending.before;
+		const date = pending.startedAt ? new Date(pending.startedAt).toLocaleString("fr-FR") : "date non enregistrée";
+		return {
+			observation,
+			text: [
+				purchaseLabel(pending) + " · " + numberFormat.format(pending.cost) + " Pixels",
+				"Envoi — " + date + " · " + (http ? "HTTP " + http : "réponse inconnue"),
+				"Solde — avant " + money(pending.balance) + " / attendu " + money(observation.expectedBalance) +
+					" / observé " + money(observation.balance),
+				"Effet — avant " + value(before) + " / attendu " + value(observation.expected) + " / observé " + value(observation.observed),
+				"Lecture du compte — " + (observation.status ? "HTTP " + observation.status : "indisponible") +
+					(observation.observedAt ? " · " + new Date(observation.observedAt).toLocaleTimeString("fr-FR") : "") +
+					(observation.readReason ? " · " + observation.readReason : ""),
+				observation.confirmable ? "Débit et effet vérifiés. Cliquez sur Vérifier." :
+					observation.manual ? "Éléments compatibles. Une confirmation manuelle est possible après vérification." :
+						"Preuves insuffisantes. Transaction conservée et achats suspendus.",
+			].join("\n"),
+		};
+	}
+
+	function showPurchaseLedger(accountId, ledger, reading) {
+		autoPurchases.accountId = accountId;
+		autoPurchases.spent = ledger.spent;
+		const balance = automaticBalance(reading?.data);
+		autoPurchases.balance = balance === null ? null : Math.floor(balance / 5);
+		const previouslyPending = autoPurchases.diagnostic !== null;
+		autoPurchases.diagnostic = ledger.pending ? purchaseDiagnostic(ledger.pending, reading) : null;
+		if (ledger.pending) autoPurchases.message = "Achat précédent non confirmé. Achats automatiques suspendus.";
+		else if (previouslyPending) autoPurchases.message = "";
+		const last = ledger.history?.at(-1);
+		const resolutions = { confirmed: "confirmé", manual: "confirmé manuellement", refused: "refusé", notSent: "non envoyé" };
+		autoPurchases.lastTransaction = last && Object.hasOwn(AUTO_UPGRADES, last.type) && resolutions[last.resolution]
+			? "Dernière transaction — " + purchaseLabel(last) + " · " + resolutions[last.resolution] + " · " + new Date(last.resolvedAt).toLocaleString("fr-FR") : "";
+	}
+
+	function refreshPurchaseLedger(accountId, reading) {
+		const auth = getAuthPayload();
+		if (!auth.token || auth.userId !== accountId || !(accountId > 0)) {
+			Object.assign(autoPurchases, { accountId: null, spent: 0, balance: null, diagnostic: null, lastTransaction: "", message: "", next: "" });
+		} else {
+			if (autoPurchases.accountId !== accountId) Object.assign(autoPurchases, { message: "", next: "", retryAt: 0 });
+			try {
+				showPurchaseLedger(accountId, readAutomaticPurchaseLedger(accountId), reading);
+			} catch (error) {
+				Object.assign(autoPurchases, { accountId, spent: null, balance: null, diagnostic: null, lastTransaction: "", message: error.message, next: "" });
+			}
+		}
+		renderAutomaticPurchases();
+	}
+
+	function recordAutomaticPurchase(accountId, ledger, reading, resolution = "confirmed") {
 		const pending = ledger.pending;
-		const spent = ledger.spent + pending.cost;
-		writeAutomaticPurchaseLedger(accountId, { spent, pending: null });
-		autoPurchases.spent = spent;
-		return pending.type === "ExtraColor";
+		const confirmed = resolution === "confirmed" || resolution === "manual";
+		const spent = ledger.spent + (confirmed ? pending.cost : 0);
+		if (!Number.isSafeInteger(spent)) throw new Error("Historique des achats hors limites.");
+		const history = [...(ledger.history ?? []), {
+			...pending, resolution, resolvedAt: Date.now(),
+			observation: confirmed ? pendingPurchaseObservation(pending, reading) : null,
+		}];
+		const saved = { ...ledger, spent, pending: null, history };
+		writeAutomaticPurchaseLedger(accountId, saved);
+		const auth = getAuthPayload();
+		if (auth.token && auth.userId === accountId) showPurchaseLedger(accountId, saved, reading);
+		return confirmed && pending.type === "ExtraColor";
+	}
+
+	async function verifyPendingPurchase(manual = false) {
+		if (autoPurchases.verifying) return;
+		const auth = getAuthPayload();
+		const accountId = auth.userId;
+		const locks = window.navigator?.locks;
+		if (!auth.token || !(accountId > 0) || !locks) {
+			updateAutomaticPurchases("Compte ou verrou inter-onglets indisponible. Transaction conservée.");
+			return;
+		}
+		autoPurchases.verifying = true;
+		renderAutomaticPurchases();
+		try {
+			await locks.request(automaticPurchaseLedgerKey(accountId), { ifAvailable: true }, async (lock) => {
+				if (!lock) {
+					updateAutomaticPurchases("Un achat ou une vérification est déjà en cours. Réessayez ensuite.");
+					return;
+				}
+				const ledger = readAutomaticPurchaseLedger(accountId);
+				const reading = await fetchEnergySnapshot(true);
+				if (!getAuthPayload().token || getAuthPayload().userId !== accountId) return;
+				showPurchaseLedger(accountId, ledger, reading);
+				if (!state.running && reading.energy) {
+					state.energy = reading.energy;
+					updateEnergyDisplay();
+				}
+				if (!ledger.pending) {
+					updateAutomaticPurchases("Aucune transaction en attente.");
+					return;
+				}
+				const pending = ledger.pending;
+				const observation = autoPurchases.diagnostic.observation;
+				let resolution = observation.confirmable ? "confirmed" : null;
+				if (!resolution && manual && observation.manual && win.confirm(
+					"Confirmer uniquement si vous avez vérifié que cet achat précis a été effectué.\n\n" +
+					autoPurchases.diagnostic.text + "\n\nLe prix enregistré sera ajouté une seule fois aux dépenses. Aucun achat ne sera envoyé. Confirmer ?"
+				)) resolution = "manual";
+				if (!resolution || !getAuthPayload().token || getAuthPayload().userId !== accountId) {
+					renderAutomaticPurchases();
+					return;
+				}
+				recordAutomaticPurchase(accountId, ledger, reading, resolution);
+				updateAutomaticPurchases(resolution === "manual" ? "Achat confirmé manuellement et journalisé." : "Achat précédent confirmé par le compte.");
+			});
+		} catch (error) {
+			updateAutomaticPurchases("Vérification impossible. Transaction conservée. " + error.message);
+		} finally {
+			autoPurchases.verifying = false;
+			renderAutomaticPurchases();
+		}
 	}
 
 	async function checkAutomaticPurchases(hasPendingPixels, accountId, config) {
 		const reading = await fetchEnergySnapshot();
 		const outcome = { reading, purchased: false, colorsChanged: false, colorsOutstanding: false };
 		const balance = automaticBalance(reading.data);
-		autoPurchases.balance = balance === null ? null : Math.floor(balance / 5);
 		if (state.stopRequested || getAuthPayload().userId !== accountId) return outcome;
 		if (!sameAutomaticPurchaseSettings(config)) {
 			updateAutomaticPurchases("Réglages modifiés dans un autre onglet. Rechargez la page.");
 			return outcome;
 		}
 		const ledger = readAutomaticPurchaseLedger(accountId);
-		autoPurchases.spent = ledger.spent;
+		showPurchaseLedger(accountId, ledger, reading);
 		if (ledger.pending) {
 			if (confirmAutomaticPurchase(ledger.pending, reading)) {
-				outcome.colorsChanged = recordAutomaticPurchase(accountId, ledger);
+				outcome.colorsChanged = recordAutomaticPurchase(accountId, ledger, reading);
 				updateAutomaticPurchases("Achat précédent confirmé par le compte.");
 			} else {
 				updateAutomaticPurchases("Achat précédent non confirmé. Achats automatiques suspendus.");
@@ -2074,14 +2282,15 @@
 			let amount = 1;
 			let before = null;
 			if (type === "FasterRecharge") {
-				if (!Number.isInteger(energy.rate) || energy.rate <= 0) continue;
-				if (energy.rate - 1 < quote.minimum) continue;
-				before = energy.rate;
+				before = accountInteger(reading.data?.energyRate);
+				if (before === null || before <= 0 || before - 1 < quote.minimum) continue;
 			} else if (type === "EnergyCapacity") {
-				if (energy.capacity === null) continue;
-				before = energy.capacity;
+				before = accountInteger(reading.data?.maxEnergy);
+				if (!before) continue;
 			} else if (type === "Energy") {
+				if (accountInteger(reading.data?.energy) === null) continue;
 				before = energy.current;
+				if (!Number.isSafeInteger(before) || before < 0) continue;
 			} else {
 				colorSource = getGhostSource();
 				colorSignature = settingsSignature();
@@ -2095,7 +2304,7 @@
 				if (amount === undefined) continue;
 				outcome.colorsOutstanding = true;
 			}
-			purchase = { type, amount, before, balance, cost: quote.cost };
+			purchase = { type, amount, before, balance, cost: quote.cost, startedAt: Date.now() };
 			break;
 		}
 
@@ -2128,29 +2337,30 @@
 		}
 		if (state.stopRequested || getAuthPayload().userId !== accountId || !sameAutomaticPurchaseSettings(config)) return outcome;
 		writeAutomaticPurchaseLedger(accountId, { ...ledger, pending: purchase });
+		showPurchaseLedger(accountId, { ...ledger, pending: purchase }, reading);
 		updateAutomaticPurchases("Achat en cours de vérification…", next);
 		const result = await callPagePurchase(purchase.type, purchase.amount, accountId);
 		if (result.notSent || [401, 402, 429].includes(result.status)) {
 			const delayMs = result.status === 429 ? rateLimitDelay(result.retryAfter) : EMPTY_ENERGY_PAUSE_MIN_MS;
 			autoPurchases.retryAt = Math.min(Number.MAX_SAFE_INTEGER, Date.now() + delayMs);
-			writeAutomaticPurchaseLedger(accountId, result.status === 429 ? { ...ledger, retryAt: autoPurchases.retryAt } : ledger);
+			purchase.httpStatus = result.status || 0;
+			const rejected = { ...ledger, pending: purchase, retryAt: autoPurchases.retryAt };
+			recordAutomaticPurchase(accountId, rejected, reading, result.notSent ? "notSent" : "refused");
 			updateAutomaticPurchases(result.status ? "Achat refusé par GeoPixels (HTTP " + result.status + ")." : "Achat interrompu avant l’envoi.", next);
 			return outcome;
 		}
 
-		if (result.status === 200) {
-			purchase.accepted = true;
-			writeAutomaticPurchaseLedger(accountId, { ...ledger, pending: purchase });
-		}
+		purchase.httpStatus = result.status || 0;
+		purchase.accepted = result.status === 200;
+		writeAutomaticPurchaseLedger(accountId, { ...ledger, pending: purchase });
 		outcome.reading = await fetchEnergySnapshot();
-		const afterBalance = automaticBalance(outcome.reading.data);
-		autoPurchases.balance = afterBalance === null ? null : Math.floor(afterBalance / 5);
+		if (getAuthPayload().userId === accountId) showPurchaseLedger(accountId, { ...ledger, pending: purchase }, outcome.reading);
 		if (getAuthPayload().userId !== accountId || !confirmAutomaticPurchase(purchase, outcome.reading)) {
 			const detail = result.status && result.status !== 200 ? " (HTTP " + result.status + ")" : "";
 			updateAutomaticPurchases("Résultat non confirmé" + detail + ". Achats suspendus jusqu’à vérification du compte.", next);
 			return outcome;
 		}
-		outcome.colorsChanged = recordAutomaticPurchase(accountId, { ...ledger, pending: purchase });
+		outcome.colorsChanged = recordAutomaticPurchase(accountId, { ...ledger, pending: purchase }, outcome.reading);
 		outcome.purchased = true;
 		updateAutomaticPurchases(label + " confirmé.");
 		return outcome;
@@ -2557,7 +2767,9 @@
 	async function refreshAccount() {
 		const auth = getAuthPayload();
 		const previous = state.energy;
-		const { energy } = await fetchEnergySnapshot(true);
+		const reading = await fetchEnergySnapshot(true);
+		const { energy } = reading;
+		if (getAuthPayload().userId === auth.userId) refreshPurchaseLedger(auth.userId, reading);
 		if (state.energy === previous && energy && getAuthPayload().userId === auth.userId) {
 			state.energy = energy;
 			updateEnergyDisplay();
@@ -3027,12 +3239,11 @@
 		state.syncing = true;
 		setButtons();
 		try {
+			const accountId = getAuthPayload().userId;
 			const reading = await fetchEnergySnapshot();
 			if (reading.energy) state.energy = reading.energy;
 			await syncBoard({ monitor: settings.workMode === "maintenance" });
-			const balance = automaticBalance(reading.data);
-			autoPurchases.balance = balance === null ? null : Math.floor(balance / 5);
-			renderAutomaticPurchases();
+			if (getAuthPayload().userId === accountId) refreshPurchaseLedger(accountId, reading);
 			setStatus("idle", "Synchronisation terminée");
 			updateProgress();
 		} catch (error) {
@@ -3134,8 +3345,15 @@
 	function renderAutomaticPurchases() {
 		if (!ui.autoControls) return;
 		const config = settings.automaticPurchases;
-		ui.autoBalance.textContent = autoPurchases.balance === null ? "—" : autoPurchases.balance + " Pixels";
-		ui.autoSpent.textContent = autoPurchases.spent + " Pixels";
+		ui.autoBalance.textContent = autoPurchases.balance === null ? "—" : numberFormat.format(autoPurchases.balance) + " Pixels";
+		ui.autoSpent.textContent = autoPurchases.spent === null ? "—" : numberFormat.format(autoPurchases.spent) + " Pixels";
+		ui.autoLastTransaction.textContent = autoPurchases.lastTransaction;
+		ui.autoLastTransaction.hidden = !autoPurchases.lastTransaction;
+		ui.autoDiagnostic.textContent = autoPurchases.diagnostic?.text ?? "";
+		ui.autoDiagnostic.hidden = !autoPurchases.diagnostic;
+		ui.autoVerify.disabled = autoPurchases.verifying || !(autoPurchases.accountId > 0);
+		ui.autoReconcile.hidden = !autoPurchases.diagnostic?.observation.manual || autoPurchases.diagnostic?.observation.confirmable;
+		ui.autoReconcile.disabled = autoPurchases.verifying;
 		ui.autoActive.textContent = config.order.filter((type) => config.enabled.includes(type))
 			.map((type) => AUTO_UPGRADES[type].label).join(" → ") || "Aucune";
 		ui.autoNext.textContent = autoPurchases.next || "—";
@@ -3144,6 +3362,8 @@
 	}
 
 	function bindAutomaticPurchases() {
+		ui.autoVerify.addEventListener("click", () => verifyPendingPurchase());
+		ui.autoReconcile.addEventListener("click", () => verifyPendingPurchase(true));
 		const policy = ui.autoControls.querySelector("#gpc-auto-policy");
 		const reserve = ui.autoControls.querySelector("#gpc-auto-reserve");
 		const limit = ui.autoControls.querySelector("#gpc-auto-limit");
@@ -3219,10 +3439,7 @@
 			refreshControls();
 		});
 
-		const accountId = getAuthPayload().userId;
-		if (Number.isSafeInteger(accountId) && accountId > 0) {
-			try { autoPurchases.spent = readAutomaticPurchaseLedger(accountId).spent; } catch {}
-		}
+		refreshPurchaseLedger(getAuthPayload().userId);
 		refreshControls();
 	}
 
@@ -3281,6 +3498,7 @@
 		const accountId = auth.token ? auth.userId : null;
 		if (accountId !== paletteView.accountId) {
 			paletteView.accountId = accountId;
+			if (autoPurchases.accountId !== accountId) refreshPurchaseLedger(accountId);
 			clearPreviousPalette(accountId);
 			renderPalette();
 			if (accountId > 0 && paletteReading.accountId !== accountId && !getOwnedColorIds() &&
@@ -3764,6 +3982,8 @@
 			#gpc-maintenance-samples { white-space: pre-line; margin: 0 0 4px; overflow-wrap: anywhere; }
 			.gpc-auto-summary { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 3px 8px; margin: 7px 0; }
 			.gpc-auto-summary dd { margin: 0; overflow-wrap: anywhere; }
+			#gpc-auto-diagnostic { white-space: pre-line; overflow-wrap: anywhere; margin: 7px 0; }
+			#gpc-auto-reconcile { margin-top: 5px; }
 			.gpc-auto-order { display: flex; flex-direction: column; gap: 4px; margin: 7px 0; }
 			.gpc-auto-order .gpc-row { justify-content: space-between; margin-top: 0; }
 			.gpc-check {
@@ -3951,6 +4171,10 @@
 						<dt>Prochain achat</dt><dd id="gpc-auto-next"></dd>
 					</dl>
 					<div id="gpc-auto-message" class="gpc-muted" role="status"></div>
+					<div id="gpc-auto-last" class="gpc-muted" hidden></div>
+					<div id="gpc-auto-diagnostic" class="gpc-muted" role="status" hidden></div>
+					<button id="gpc-auto-verify" class="gpc-btn" type="button">Vérifier la transaction</button>
+					<button id="gpc-auto-reconcile" class="gpc-btn" type="button" hidden>Confirmer l’achat vérifié</button>
 					<fieldset id="gpc-auto-controls" aria-label="Améliorations automatiques">
 						<div class="gpc-energy-grid">
 							<label style="grid-column: 1 / -1;">Politique budgétaire
@@ -4081,6 +4305,10 @@
 		ui.autoActive = panel.querySelector("#gpc-auto-active");
 		ui.autoNext = panel.querySelector("#gpc-auto-next");
 		ui.autoMessage = panel.querySelector("#gpc-auto-message");
+		ui.autoLastTransaction = panel.querySelector("#gpc-auto-last");
+		ui.autoDiagnostic = panel.querySelector("#gpc-auto-diagnostic");
+		ui.autoVerify = panel.querySelector("#gpc-auto-verify");
+		ui.autoReconcile = panel.querySelector("#gpc-auto-reconcile");
 		ui.etaText = panel.querySelector("#gpc-eta");
 		ui.free = panel.querySelector("#gpc-free");
 		ui.alpha = panel.querySelector("#gpc-alpha");
