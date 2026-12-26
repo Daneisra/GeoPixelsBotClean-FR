@@ -14,6 +14,7 @@ async function fixture({
 	templateWidth = pixels, topLeft = { x: 0, y: 0 }, decodedTiles, initialAccountStatus = 200,
 	base = 'let Colors = ["#FFFFFF", "#000000", "#00000000"];',
 	nativeColors = palette, nativeProfile, formatAccountColors = (colors) => colors,
+	activeEvent = 0, eventEnergy, nativeNotice = true,
 } = {}) {
 	const nodes = new Map();
 	const timers = new Map();
@@ -21,12 +22,13 @@ async function fixture({
 	const sent = [];
 	const tileReads = [];
 	const purchases = [];
+	let accountReads = 0;
 	const confirmations = [];
 	const notifications = [];
 	const painted = new Map();
 	const windowEvents = new Map();
 	const activeLocks = new Set();
-	const account = { energy, capacity, balance, colors: [...palette], paintResponses: [], purchaseResponses: [], status: initialAccountStatus, date: null, tick: 1, rate };
+	const account = { energy, capacity, balance, colors: [...palette], paintResponses: [], purchaseResponses: [], status: initialAccountStatus, date: null, tick: 1, rate, eventEnergy };
 	account.formatColors = formatAccountColors;
 	const tariffs = { FasterRecharge: 500, EnergyCapacity: 50, Energy: 10, ExtraColor: 100 };
 	const shop = new Map([
@@ -87,6 +89,7 @@ async function fixture({
 			headers: { get: (key) => headers[key] ?? null },
 			json: async () => data,
 			text: async () => typeof data === "string" ? data : JSON.stringify(data),
+			clone: () => reply(status, data, headers),
 		};
 	}
 
@@ -94,9 +97,11 @@ async function fixture({
 		if (url === "https://geopixels.net/js/index.js?c=4") return reply(200, base);
 		const body = JSON.parse(init.body);
 		if (url === "/GetUserData") {
+			accountReads++;
 			const response = reply(account.status, account.responseBody ?? {
 				energy: account.reportedEnergy ?? account.energy, maxEnergy: account.capacity, checkedTick: account.tick,
 				energyRate: account.rate, pixels: account.balance * 5, colors: account.formatColors(account.colors), id: account.id ?? 7,
+				eventEnergy: account.eventEnergy,
 			}, { Date: account.date, "Retry-After": account.readRetryAfter });
 			await account.delayedReads?.shift();
 			return response;
@@ -183,7 +188,7 @@ async function fixture({
 		confirm(message) { confirmations.push(message); return allow; },
 		userID: 7, tokenUser: "local-fixture", subject: "local-fixture",
 		currentEnergy: energy, maxEnergy: capacity, energyRate: account.rate,
-		Colors: nativeColors, userData: nativeProfile,
+		Colors: nativeColors, userData: nativeProfile, activeEvent, serverEvents: [{ id: 2, name: "Christmas" }],
 		ghostImageOriginalData: { width: templateWidth, data: template ?? new Uint8Array(pixels * 4).fill(255) },
 		ghostImageTopLeft: topLeft,
 	});
@@ -192,7 +197,10 @@ async function fixture({
 		readyState: "complete", createElement,
 		scripts: [{ src: "https://geopixels.net/js/index.js?c=4" }],
 		getElementById(id) {
-			if (id === "freeColorNotice") return {};
+			if (id === "freeColorNotice") return nativeNotice ? {
+				textContent: account.colors.length < 34 ? "Your next " + (34 - account.colors.length) + " colors are free" : "",
+				classList: { contains: () => account.colors.length >= 34 },
+			} : {};
 			const quote = shop.get(id);
 			if (quote) return { parentElement: { parentElement: { children: [{ textContent: quote() }] } } };
 		},
@@ -212,10 +220,28 @@ async function fixture({
 		maxActiveRequests: () => maxActiveRequests,
 		node: (name) => nodes.get("#gpc-" + name),
 		setTemplate(data) { context.ghostImageOriginalData = { width: templateWidth, data }; },
-		async triggerPagePurchase() {
-			context.dispatchEvent({ type: "gpc-account-purchase" });
+		accountReads: () => accountReads,
+		async nativeRead() {
+			now++;
+			const response = await context.fetch("/GetUserData", { method: "POST",
+				body: JSON.stringify({ userId: context.userID, token: context.tokenUser }), signal: AbortSignal.timeout(1000) });
+			if (response.ok) {
+				const profile = await response.json();
+				if (profile && profile.id === context.userID) context.userData = profile;
+			}
 			await flush();
 		},
+		async nativeBuy(type, amount) {
+			await context.fetch("/MakePurchase", { method: "POST", body: JSON.stringify({ type, amount }),
+				signal: AbortSignal.timeout(1000) });
+			await this.nativeRead();
+		},
+		async triggerPagePurchase() {
+			context.dispatchEvent({ type: "gpc-account-purchase" });
+			void this.nativeRead();
+			await flush();
+		},
+		setActiveEvent(id) { context.activeEvent = id; },
 		setAccountId(id) { context.userID = id; account.id = id; },
 		holdPurchaseLock() {
 			const key = settingsKey + "_purchases_7";
@@ -224,6 +250,7 @@ async function fixture({
 		},
 		setNativeColors(colors) { context.Colors = colors; },
 		logout() { context.tokenUser = ""; },
+		changeSession() { context.tokenUser = "fixture-new-session"; },
 		elapse(ms) { now += ms; },
 		async advance(expectedMs) {
 			assert.equal(timers.size, 1);
@@ -241,7 +268,7 @@ const sizes = (session, ...expected) => assert.deepEqual(session.requests, expec
 
 test("les salves par défaut attendent la pleine capacité, y compris après une augmentation", async () => {
 	const s = await fixture({ energy: 9, pixels: 15, settings: { minimized: true } });
-	assert.equal(s.bot.version, "1.1.19");
+	assert.equal(s.bot.version, "1.1.20");
 	assert.equal(s.bot.settings().energyMode, "salvos");
 	assert.equal(s.bot.settings().minimized, true);
 	const run = s.bot.start();
@@ -429,597 +456,499 @@ const automatic = (enabled, overrides = {}) => ({
 });
 const purchaseLedger = (session) => JSON.parse(session.storage.getItem(settingsKey + "_purchases_7"));
 
-test("les achats exigent une autorisation explicite et toute modification la retire", async () => {
-	const s = await fixture({ pixels: 1, balance: 100, settings: {
-		automaticPurchases: automatic(["EnergyCapacity"], { accountId: null }),
-	} });
-	assert.equal(s.confirmations.length, 0);
-	await s.bot.start();
-	assert.deepEqual(s.purchases, []);
-	s.node("auto-authorize").events.click();
-	assert.equal(s.confirmations.length, 1);
-	assert.equal(s.bot.settings().automaticPurchases.accountId, 7);
-	s.node("auto-higher-EnergyCapacity").events.click();
-	assert.equal(s.bot.settings().automaticPurchases.order[0], "EnergyCapacity");
+// Les tests v1.1.17 à v1.1.19 qui envoyaient des achats simulés ont été exécutés sur
+// la base 93cdbb8. Les tests de ce périmètre qualifient maintenant le conseil local,
+// l'observation d'achats natifs simulés et les journaux hérités.
+const historicalCapacity = (overrides = {}) => ({
+	type: "EnergyCapacity", amount: 1, before: 1285, balance: 294 * 5, cost: 50, ...overrides,
+});
+const indeterminateCapacity = () => ({
+	...historicalCapacity(), resolution: "indeterminate", resolvedAt: 123,
+	observation: { balance: 810 * 5, expectedBalance: 244 * 5, expected: 1290, observed: 1290, status: 200, observedAt: 100 },
+});
+const journalFor = (pending = null, overrides = {}) => JSON.stringify({ spent: 15350, pending, ...overrides });
+const diagnose = async (session) => {
+	const reads = session.accountReads();
+	const tiles = session.tileReads.length;
+	const requests = session.purchases.length;
+	const journal = session.storage.getItem(settingsKey + "_purchases_7");
+	const config = session.storage.getItem(settingsKey);
+	const result = await session.bot.purchaseDebug();
+	assert.equal(session.accountReads(), reads, "Le diagnostic ne relit pas le serveur.");
+	assert.equal(session.tileReads.length, tiles, "Le diagnostic ne synchronise pas la carte.");
+	assert.equal(session.purchases.length, requests, "Le diagnostic n’envoie aucun achat.");
+	assert.equal(session.storage.getItem(settingsKey + "_purchases_7"), journal, "Le diagnostic ne modifie pas le journal.");
+	assert.equal(session.storage.getItem(settingsKey), config, "Le diagnostic ne modifie pas les préférences.");
+	return result;
+};
+
+test("le cas réel v1.1.19 affiche la capacité 1300 vers 1305 avec 1278 Pixels et aucune transaction", async () => {
+	const journal = journalFor(null, { suspended: false, history: [indeterminateCapacity()] });
+	const s = await fixture({ energy: 0, capacity: 1300, balance: 1278, ledger: journal,
+		settings: { automaticPurchases: automatic(["EnergyCapacity"], { reserve: 0 }) } });
+	const view = await diagnose(s);
+	assert.equal(view.balance, 1278);
+	assert.equal(view.spent, 15350);
+	assert.equal(view.uncertain, 50);
+	assert.equal(view.pending, false);
+	assert.equal(view.proposal.before, 1300);
+	assert.equal(view.proposal.cost, 50);
+	assert.match(view.next, /1\s300 → 1\s305/);
+	assert.match(s.node("auto-module").textContent, /peinture inactive/);
+	assert.match(s.node("auto-authorization").textContent, /enregistrée/);
 	assert.equal(s.bot.settings().automaticPurchases.accountId, null);
-	const denied = await fixture({ allow: false, settings: {
-		automaticPurchases: automatic(["Energy"], { accountId: null }),
-	} });
-	denied.node("auto-authorize").events.click();
-	assert.equal(denied.bot.settings().automaticPurchases.accountId, null);
-});
-
-test("le mode illimité dépense selon la priorité et réévalue pendant l’attente d’une salve", async () => {
-	const s = await fixture({ energy: 0, capacity: 50, rate: 17, balance: 1060, settings: {
-		automaticPurchases: automatic(["FasterRecharge", "EnergyCapacity", "Energy"], { reserve: 10 }),
-	} });
-	const run = s.bot.start();
-	await flush();
-	assert.deepEqual(s.purchases, [{ type: "FasterRecharge", amount: 1 }]);
-	await s.advance(1200);
-	await s.advance(1200);
-	assert.deepEqual(s.purchases.map(({ type }) => type), ["FasterRecharge", "FasterRecharge", "EnergyCapacity"]);
-	assert.equal(s.account.rate, 15);
-	assert.equal(s.account.capacity, 55);
-	assert.equal(s.account.balance, 10);
-	assert.equal(purchaseLedger(s).spent, 1050);
-	await s.advance(1200);
-	assert.match(s.node("auto-message").textContent, /solde insuffisant/i);
-	assert.match(s.node("auto-next").textContent, /Capacité énergétique/);
-	assert.equal(s.node("energy").textContent, "0 / 55");
-	sizes(s);
-	s.bot.stop();
-	await run;
-});
-
-test("le plafond limité et la réserve utilisent le tarif affiché et les dépenses cumulées", async () => {
-	const config = automatic(["EnergyCapacity"], { policy: "limited", limit: 120, reserve: 20 });
-	const s = await fixture({ energy: 0, balance: 150, settings: { automaticPurchases: config } });
-	s.tariffs.EnergyCapacity = 60;
-	const run = s.bot.start();
-	await flush();
-	await s.advance(1200);
-	await s.advance(1200);
-	assert.equal(s.purchases.length, 2);
-	assert.equal(s.account.balance, 30);
-	assert.equal(s.node("auto-spent").textContent, "120 Pixels");
-	s.account.balance = 100;
-	await s.advance(15000);
-	assert.equal(s.purchases.length, 2);
-	assert.match(s.node("auto-message").textContent, /plafond cumulé/i);
-	const journal = s.storage.getItem(settingsKey + "_purchases_7");
-	s.bot.stop();
-	await run;
-
-	const reloaded = await fixture({ energy: 0, balance: 100, ledger: journal, settings: { automaticPurchases: config } });
-	const resumed = reloaded.bot.start();
-	await flush();
-	assert.deepEqual(reloaded.purchases, []);
-	assert.equal(reloaded.node("auto-spent").textContent, "120 Pixels");
-	reloaded.bot.stop();
-	await resumed;
-});
-
-test("la recharge confirmée ajoute 20 points avant que la salve puisse peindre", async () => {
-	const s = await fixture({ energy: 0, capacity: 15, balance: 10, pixels: 1, bridge: false, settings: {
-		automaticPurchases: automatic(["Energy"]),
-	} });
-	await s.bot.start();
-	assert.deepEqual(s.purchases, [{ type: "Energy", amount: 1 }]);
-	assert.equal(s.account.energy, 19);
-	assert.equal(s.account.balance, 0);
-	assert.equal(purchaseLedger(s).spent, 10);
-	sizes(s, 1);
-});
-
-test("les couleurs sont vérifiées sur la carte et les déblocages gratuits restent possibles sans Pixels", async () => {
-	const s = await fixture({
-		pixels: 4, balance: 0,
-		template: new Uint8Array([255, 255, 255, 255, 0x12, 0x34, 0x56, 255, 0x65, 0x43, 0x21, 255, 0x32, 0x54, 0x76, 255]),
-		settings: { ignoredColors: ["#325476"], automaticPurchases: automatic(["ExtraColor"]) },
-	});
-	s.painted.set("1,0", [1, 0, 0x123456]);
-	const run = s.bot.start();
-	await flush();
-	assert.deepEqual(s.purchases, [{ type: "ExtraColor", amount: 0x654321 }]);
-	assert.equal(purchaseLedger(s).spent, 0);
-	await s.advance(1200);
-	sizes(s, 2);
-	await s.advance(1200);
-	await run;
-	assert.equal(s.purchases.length, 1);
-	assert.equal(s.painted.get("2,0")[2], 0x654321);
-	assert.equal(s.painted.has("3,0"), false);
-});
-
-test("une couleur payante respecte la réserve et utilise le tarif affiché", async () => {
-	const fullPalette = [0xFFFFFF, ...Array.from({ length: 33 }, (_, index) => index)];
-	const s = await fixture({
-		pixels: 1, energy: 0, balance: 100, palette: fullPalette,
-		template: new Uint8Array([0x12, 0x34, 0x56, 255]),
-		settings: { automaticPurchases: automatic(["ExtraColor"], { reserve: 5 }) },
-	});
+	assert.equal(s.bot.settings().automaticPurchases.historicalAccountId, 7);
+	assert.equal(JSON.parse(s.storage.getItem(settingsKey)).automaticPurchases.accountId, null);
+	assert.match(s.node("auto-checked").textContent, /\d/);
+	assert.equal(s.storage.getItem(settingsKey + "_purchases_7"), journal);
+	assert.deepEqual(s.purchases, []);
 	const run = s.bot.start();
 	await flush();
 	assert.deepEqual(s.purchases, []);
-	assert.match(s.node("auto-next").textContent, /100 Pixels/);
-	s.account.balance = 105;
-	await s.advance(15000);
-	assert.deepEqual(s.purchases, [{ type: "ExtraColor", amount: 0x123456 }]);
-	assert.equal(s.account.balance, 5);
-	assert.equal(purchaseLedger(s).spent, 100);
+	assert.match(s.node("auto-module").textContent, /peinture en cours/);
 	s.bot.stop();
 	await run;
 });
 
-test("une réponse supposée favorable sans effet vérifié bloque toute répétition après rechargement", async () => {
-	const config = automatic(["EnergyCapacity"], { policy: "limited", limit: 50 });
-	const s = await fixture({ energy: 0, balance: 100, settings: { automaticPurchases: config } });
-	s.account.purchaseResponses.push({ noEffect: true });
-	const run = s.bot.start();
-	await flush();
-	assert.equal(s.purchases.length, 1);
-	assert.equal(purchaseLedger(s).spent, 0);
-	assert.match(s.node("auto-message").textContent, /résultat non confirmé/i);
-	const journal = s.storage.getItem(settingsKey + "_purchases_7");
-	assert.equal(purchaseLedger(s).pending.type, "EnergyCapacity");
-	s.bot.stop();
-	await run;
-
-	const reloaded = await fixture({ energy: 0, balance: 100, ledger: journal, settings: { automaticPurchases: config } });
-	const resumed = reloaded.bot.start();
-	await flush();
-	assert.deepEqual(reloaded.purchases, []);
-	assert.match(reloaded.node("auto-message").textContent, /achat précédent non confirmé/i);
-	reloaded.account.capacity = 15;
-	reloaded.account.balance = 50;
-	await reloaded.advance(15000);
-	assert.equal(purchaseLedger(reloaded).spent, 50);
-	assert.equal(purchaseLedger(reloaded).pending, null);
-	assert.deepEqual(reloaded.purchases, []);
-	reloaded.bot.stop();
-	await resumed;
-});
-
-test("un délai réseau ambigu n’essaie jamais un autre chemin d’achat", async () => {
-	const s = await fixture({ energy: 0, balance: 100, settings: { automaticPurchases: automatic(["EnergyCapacity"]) } });
-	s.account.purchaseResponses.push({ throws: true });
-	const run = s.bot.start();
-	await flush();
-	assert.equal(s.purchases.length, 1);
-	assert.equal(purchaseLedger(s).pending.type, "EnergyCapacity");
-	await s.advance(15000);
-	assert.equal(s.purchases.length, 1);
-	s.bot.stop();
-	await run;
-});
-
-test("une transaction ancienne avec solde divergent s’affiche et peut être rapprochée une seule fois", async () => {
-	const pending = { type: "EnergyCapacity", amount: 1, before: 1285, balance: 4000, cost: 50, accepted: true };
-	const s = await fixture({ energy: 0, capacity: 1290, balance: 810, ledger: JSON.stringify({ spent: 15350, pending }) });
-	const diagnostic = s.node("auto-diagnostic");
-	assert.match(diagnostic.textContent, /HTTP 200/);
-	assert.match(diagnostic.textContent, /avant 800 Pixels \/ attendu 750 Pixels \/ observé 810 Pixels/);
-	assert.match(diagnostic.textContent, /avant 1\s285 \/ attendu 1\s290 \/ observé 1\s290/);
-	assert.match(s.node("auto-spent").textContent, /15\s350 Pixels/);
-	assert.equal(s.node("auto-reconcile").hidden, false);
-	await assert.rejects(() => s.bot.buyEnergyCapacity(1), /reste à vérifier/);
-	await s.node("auto-verify").events.click();
-	assert.deepEqual(purchaseLedger(s).pending, pending);
-	assert.equal(purchaseLedger(s).spent, 15350);
-	await s.node("auto-reconcile").events.click();
-	assert.equal(s.confirmations.length, 1);
-	assert.equal(purchaseLedger(s).pending, null);
-	assert.equal(purchaseLedger(s).spent, 15400);
-	assert.equal(purchaseLedger(s).history.length, 1);
-	assert.equal(purchaseLedger(s).history[0].resolution, "manual");
-	assert.equal(purchaseLedger(s).history[0].observation.balance, 4050);
-	assert.match(s.node("auto-last").textContent, /confirmé manuellement/);
-	assert.equal(s.node("auto-diagnostic").hidden, true);
-	await s.node("auto-reconcile").events.click();
-	assert.equal(purchaseLedger(s).spent, 15400);
+test("une autorisation historique absente ne déclenche aucun achat et reste modifiable en préférences", async () => {
+	const s = await fixture({ balance: 100, settings: { automaticPurchases: automatic(["EnergyCapacity"], { accountId: null }) } });
+	const view = await diagnose(s);
+	assert.match(view.authorization, /Absente/);
+	assert.equal(view.proposal.cost, 50);
+	s.node("auto-authorize").events.click();
+	assert.equal(s.bot.settings().automaticPurchases.accountId, null);
+	assert.equal(s.confirmations.length, 0);
 	assert.deepEqual(s.purchases, []);
-	const restarted = await fixture({ energy: 0, capacity: 1290, balance: 810, ledger: JSON.stringify(purchaseLedger(s)) });
-	assert.match(restarted.node("auto-spent").textContent, /15\s400 Pixels/);
-	assert.match(restarted.node("auto-last").textContent, /confirmé manuellement/);
-	assert.equal(restarted.node("auto-reconcile").hidden, true);
 });
 
-test("une réponse perdue avec débit et effet exacts exige une confirmation explicite, même après rechargement", async () => {
-	const config = automatic(["EnergyCapacity"], { policy: "limited", limit: 50 });
-	const s = await fixture({ energy: 0, balance: 100, settings: { automaticPurchases: config } });
-	s.account.purchaseResponses.push({ throws: true, change(account) { account.capacity += 5; account.balance -= 50; } });
-	const run = s.bot.start();
-	await flush();
-	assert.equal(purchaseLedger(s).pending.httpStatus, 0);
-	assert.equal(purchaseLedger(s).spent, 0);
-	s.bot.stop();
-	await run;
-	const restarted = await fixture({ energy: 0, capacity: 15, balance: 50, ledger: JSON.stringify(purchaseLedger(s)),
-		settings: { automaticPurchases: config } });
-	assert.match(restarted.node("auto-diagnostic").textContent, /réponse inconnue/);
-	await restarted.node("auto-verify").events.click();
-	assert.equal(purchaseLedger(restarted).spent, 0);
-	assert.equal(restarted.node("auto-reconcile").hidden, false);
-	await restarted.node("auto-reconcile").events.click();
-	assert.equal(purchaseLedger(restarted).spent, 50);
-	assert.equal(purchaseLedger(restarted).history[0].resolution, "manual");
-	assert.deepEqual(restarted.purchases, []);
-});
-
-test("un refus non définitif ou une réponse perdue avec débit divergent reste bloqué", async () => {
-	for (const [httpStatus, balance] of [[403, 50], [500, 50], [0, 60]]) {
-		const pending = { type: "EnergyCapacity", amount: 1, before: 10, balance: 500, cost: 50, accepted: false, httpStatus };
-		const s = await fixture({ energy: 0, capacity: 15, balance, ledger: JSON.stringify({ spent: 100, pending }) });
-		await s.node("auto-verify").events.click();
-		assert.equal(s.node("auto-reconcile").hidden, true);
-		await s.node("auto-reconcile").events.click();
-		assert.deepEqual(purchaseLedger(s).pending, pending);
-		assert.equal(purchaseLedger(s).spent, 100);
-		assert.deepEqual(s.purchases, []);
+test("le conseil respecte les politiques Désactivé, Limité et Illimité", async () => {
+	for (const policy of ["off", "limited", "unlimited"]) {
+		const s = await fixture({ capacity: 10, balance: 100, settings: { automaticPurchases: automatic(["EnergyCapacity"], { policy, limit: 49 }) } });
+		const view = await diagnose(s);
+		if (policy === "off") {
+			assert.equal(view.proposal, null);
+			assert.match(view.reason, /désactivé/i);
+		} else {
+			assert.equal(view.proposal.cost, 50);
+			assert.match(view.reason, policy === "limited" ? /plafond/i : /Achat manuel/);
+		}
 	}
 });
 
-test("la vérification manuelle refusée par l’utilisateur ou sans données fiables conserve le journal", async () => {
-	const pending = { type: "EnergyCapacity", amount: 1, before: 10, balance: 500, cost: 50, accepted: true };
-	const journal = JSON.stringify({ spent: 100, pending, history: [{ type: "EnergyCapacity", resolution: "confirmed", resolvedAt: 1 }] });
-	const s = await fixture({ energy: 0, capacity: 15, balance: 60, ledger: journal, allow: false });
-	await s.node("auto-reconcile").events.click();
-	assert.equal(s.confirmations.length, 1);
-	assert.equal(s.storage.getItem(settingsKey + "_purchases_7"), journal);
-	s.account.status = 503;
-	await s.node("auto-verify").events.click();
-	assert.match(s.node("auto-diagnostic").textContent, /HTTP 503/);
-	assert.match(s.node("auto-diagnostic").textContent, /observé inconnu/);
-	assert.equal(s.node("auto-reconcile").hidden, true);
-	s.account.status = 200;
-	s.account.id = 8; // réponse d’un compte différent
-	await s.node("auto-verify").events.click();
-	assert.equal(s.node("auto-reconcile").hidden, true);
-	assert.match(s.node("auto-diagnostic").textContent, /réponse correspond à un autre compte/);
-	assert.equal(s.storage.getItem(settingsKey + "_purchases_7"), journal);
+test("la réserve et les 50 Pixels indéterminés sont inclus dans le plafond limité", async () => {
+	for (const [reserve, limit, expected] of [[61, 15500, /solde insuffisant/i], [0, 15449, /plafond/i], [0, 15450, /Achat manuel/]]) {
+		const s = await fixture({ capacity: 1290, balance: 100, ledger: journalFor(null, { history: [indeterminateCapacity()] }),
+			settings: { automaticPurchases: automatic(["EnergyCapacity"], { policy: "limited", reserve, limit }) } });
+		const result = await diagnose(s);
+		assert.match(result.reason, expected);
+		assert.equal(result.uncertain, 50);
+	}
+});
+
+test("la vitesse, la capacité et la recharge sont évaluées en unités World", async () => {
+	for (const [type, cost, target] of [
+		["EnergyCapacity", 50, /10 → 15/], ["FasterRecharge", 500, /17 s → 16 s/], ["Energy", 10, /\+20 énergie World/],
+	]) {
+		const s = await fixture({ capacity: 10, energy: 4, rate: 17, balance: 1000, settings: { automaticPurchases: automatic([type]) } });
+		const view = await diagnose(s);
+		assert.equal(view.proposal.cost, cost);
+		assert.match(view.proposal.target, target);
+	}
+});
+
+test("la vitesse au minimum est expliquée et l’amélioration suivante reste envisagée", async () => {
+	const s = await fixture({ rate: 15, balance: 1000, settings: { automaticPurchases: automatic(["FasterRecharge"]) } });
+	assert.match((await diagnose(s)).reason, /minimum/);
+	s.node("auto-enabled-EnergyCapacity").checked = true;
+	s.node("auto-enabled-EnergyCapacity").events.change();
+	await flush();
+	assert.equal((await diagnose(s)).proposal.type, "EnergyCapacity");
+});
+
+test("les nouveaux tarifs et incréments de la boutique sont lus sans envoyer de commande", async () => {
+	const s = await fixture({ energy: 0, capacity: 1300, balance: 1278, settings: { automaticPurchases: automatic(["EnergyCapacity"]) } });
+	s.shop.set("EnergyCapacityInput", () => "75 Pixels / +10 max");
+	const view = await diagnose(s);
+	assert.equal(view.proposal.cost, 75);
+	assert.match(view.proposal.target, /1\s300 → 1\s310/);
+	s.shop.set("EnergyCapacityInput", () => "Tarif indisponible");
+	assert.match((await diagnose(s)).reason, /non vérifiable/);
+});
+
+test("une couleur du modèle est conseillée sans requête de carte et sa gratuité doit être affichée", async () => {
+	const s = await fixture({ pixels: 1, balance: 0, template: new Uint8Array([0x12, 0x34, 0x56, 255]),
+		settings: { automaticPurchases: automatic(["ExtraColor"]) } });
+	const view = await diagnose(s);
+	assert.equal(view.proposal.amount, 0x123456);
+	assert.equal(view.proposal.cost, 0);
+	assert.match(view.reason, /non observé/);
+	const missingNotice = await fixture({ pixels: 1, balance: 0, nativeNotice: false,
+		template: new Uint8Array([0x12, 0x34, 0x56, 255]), settings: { automaticPurchases: automatic(["ExtraColor"]) } });
+	assert.equal((await diagnose(missingNotice)).proposal.cost, 100);
+});
+
+test("une couleur déjà détenue ne donne lieu à aucun nouvel achat", async () => {
+	const s = await fixture({ palette: [0x123456], pixels: 1, template: new Uint8Array([0x12, 0x34, 0x56, 255]),
+		settings: { automaticPurchases: automatic(["ExtraColor"]) } });
+	assert.equal((await diagnose(s)).proposal, null);
+	assert.match((await s.bot.buyColor("#123456")).reason, /déjà détenue/);
 	assert.deepEqual(s.purchases, []);
 });
 
-test("la vérification attend le verrou et ne peut pas rapprocher une transaction d’un compte quitté", async () => {
-	const pending = { type: "EnergyCapacity", amount: 1, before: 10, balance: 500, cost: 50, accepted: true };
-	const journal = JSON.stringify({ spent: 100, pending });
-	const s = await fixture({ energy: 0, capacity: 15, balance: 50, ledger: journal });
+test("le conseil d’une couleur payante respecte la réserve", async () => {
+	const palette = [0xFFFFFF, ...Array.from({ length: 33 }, (_, i) => i)];
+	const s = await fixture({ pixels: 1, balance: 100, palette,
+		template: new Uint8Array([0x12, 0x34, 0x56, 255]), settings: { automaticPurchases: automatic(["ExtraColor"], { reserve: 5 }) } });
+	const result = await diagnose(s);
+	assert.equal(result.proposal.cost, 100);
+	assert.match(result.reason, /solde insuffisant/i);
+});
+
+test("un achat natif externe fait évoluer le conseil sans gonfler les dépenses historiques", async () => {
+	const s = await fixture({ capacity: 1290, balance: 1278, ledger: journalFor(null, { history: [indeterminateCapacity()] }),
+		settings: { automaticPurchases: automatic(["EnergyCapacity"]) } });
+	await s.nativeBuy("EnergyCapacity", 1);
+	const view = await diagnose(s);
+	assert.equal(view.proposal.before, 1295);
+	assert.equal(view.balance, 1228);
+	assert.equal(view.spent, 15350);
+	assert.equal(view.uncertain, 50);
+	assert.deepEqual(s.purchases, [{ type: "EnergyCapacity", amount: 1 }]);
+});
+
+test("une transaction historique favorable sans effet reste en attente après rechargement", async () => {
+	const pending = historicalCapacity({ accepted: true, httpStatus: 200 });
+	const raw = journalFor(pending);
+	const s = await fixture({ capacity: 1285, balance: 294, ledger: raw, settings: { automaticPurchases: automatic(["EnergyCapacity"]) } });
+	assert.equal((await diagnose(s)).pending, true);
+	await s.node("auto-verify").events.click();
+	assert.equal(s.storage.getItem(settingsKey + "_purchases_7"), raw);
+	const reloaded = await fixture({ capacity: 1290, balance: 244, ledger: raw });
+	await reloaded.node("auto-verify").events.click();
+	assert.equal(purchaseLedger(reloaded).spent, 15400);
+	assert.equal(purchaseLedger(reloaded).pending, null);
+	assert.equal(purchaseLedger(reloaded).history[0].resolution, "confirmed");
+	assert.deepEqual(reloaded.purchases, []);
+});
+
+test("des gains de Pixels ne sont pas un débit exact et une réponse HTTP 200 permet un rapprochement explicite", async () => {
+	const pending = historicalCapacity({ accepted: true });
+	const s = await fixture({ capacity: 1290, balance: 810, ledger: journalFor(pending) });
+	await s.node("auto-verify").events.click();
+	assert.deepEqual(purchaseLedger(s).pending, pending);
+	assert.equal(s.node("auto-reconcile").hidden, false);
+	await s.node("auto-reconcile").events.click();
+	assert.equal(s.confirmations.length, 1);
+	assert.equal(purchaseLedger(s).spent, 15400);
+	assert.equal(purchaseLedger(s).history[0].resolution, "manual");
+	await s.node("auto-reconcile").events.click();
+	assert.equal(purchaseLedger(s).spent, 15400);
+});
+
+test("une réponse perdue avec débit exact et effet durable exige toujours une confirmation explicite", async () => {
+	const pending = historicalCapacity({ httpStatus: 0, accepted: false });
+	const s = await fixture({ capacity: 1290, balance: 244, ledger: journalFor(pending) });
+	await s.node("auto-verify").events.click();
+	assert.equal(purchaseLedger(s).spent, 15350);
+	await s.node("auto-reconcile").events.click();
+	assert.equal(purchaseLedger(s).spent, 15400);
+	assert.equal(purchaseLedger(s).history[0].resolution, "manual");
+});
+
+test("une réponse perdue avec solde divergent reste indéterminée", async () => {
+	const pending = historicalCapacity({ httpStatus: 0, accepted: false });
+	const s = await fixture({ capacity: 1290, balance: 810, ledger: journalFor(pending) });
+	await s.node("auto-verify").events.click();
+	assert.equal(s.node("auto-reconcile").hidden, true);
+	assert.equal(s.node("auto-archive").hidden, false);
+	assert.equal(purchaseLedger(s).spent, 15350);
+});
+
+test("les refus HTTP connus ne permettent ni confirmation fictive ni archivage", async () => {
+	for (const httpStatus of [401, 402, 403, 429, 500]) {
+		const pending = historicalCapacity({ httpStatus, accepted: false });
+		const raw = journalFor(pending);
+		const s = await fixture({ capacity: 1290, balance: 810, ledger: raw });
+		await s.node("auto-verify").events.click();
+		assert.equal(s.node("auto-reconcile").hidden, true);
+		assert.equal(s.node("auto-archive").hidden, true);
+		await s.node("auto-archive").events.click();
+		assert.equal(s.storage.getItem(settingsKey + "_purchases_7"), raw);
+	}
+});
+
+test("une lecture indisponible après un achat natif ne confirme pas une transaction avec le profil périmé", async () => {
+	const pending = historicalCapacity({ accepted: true });
+	const raw = journalFor(pending);
+	const s = await fixture({ capacity: 1290, balance: 244, ledger: raw });
+	s.account.status = 503;
+	await s.nativeRead();
+	await s.node("auto-verify").events.click();
+	assert.equal(s.storage.getItem(settingsKey + "_purchases_7"), raw);
+	assert.equal(s.node("auto-archive").hidden, true);
+	assert.match(s.node("auto-diagnostic").textContent, /HTTP 503/);
+});
+
+test("la confirmation manuelle refusée par l’utilisateur conserve l’intégralité du journal", async () => {
+	const pending = historicalCapacity({ accepted: true });
+	const raw = journalFor(pending, { history: [{ type: "EnergyCapacity", resolution: "confirmed", resolvedAt: 1 }] });
+	const s = await fixture({ capacity: 1290, balance: 810, ledger: raw, allow: false });
+	await s.node("auto-reconcile").events.click();
+	assert.equal(s.confirmations.length, 1);
+	assert.equal(s.storage.getItem(settingsKey + "_purchases_7"), raw);
+});
+
+test("le verrou inter-onglets protège la vérification et le diagnostic signale le conflit", async () => {
+	const raw = journalFor(historicalCapacity({ accepted: true }));
+	const s = await fixture({ capacity: 1290, balance: 244, ledger: raw });
 	const release = s.holdPurchaseLock();
 	await s.node("auto-verify").events.click();
 	assert.match(s.node("auto-message").textContent, /déjà en cours/);
-	assert.equal(s.storage.getItem(settingsKey + "_purchases_7"), journal);
+	assert.match((await diagnose(s)).reason, /conflit inter-onglets/i);
 	release();
+	assert.equal(s.storage.getItem(settingsKey + "_purchases_7"), raw);
+});
+
+test("une lecture retardée d’un compte quitté reste inutilisable pour le journal", async () => {
+	const raw = journalFor(historicalCapacity({ accepted: true }));
+	const s = await fixture({ capacity: 1285, balance: 294, ledger: raw });
+	s.account.capacity = 1290;
+	s.account.balance = 244;
 	let finish;
 	s.account.delayedReads = [new Promise((resolve) => { finish = resolve; })];
-	const verify = s.node("auto-verify").events.click();
+	const read = s.nativeRead();
 	await flush();
 	s.setAccountId(8);
 	finish();
-	await verify;
-	assert.equal(s.storage.getItem(settingsKey + "_purchases_7"), journal);
+	await read;
+	await s.node("auto-verify").events.click();
+	assert.equal(s.storage.getItem(settingsKey + "_purchases_7"), raw);
 	assert.equal(s.storage.getItem(settingsKey + "_purchases_8"), null);
-	assert.deepEqual(s.purchases, []);
 });
 
-test("une recharge estimée par le temps ne prouve pas une recharge achetée", async () => {
+test("une recharge estimée par le temps ne confirme pas une recharge achetée", async () => {
 	const pending = { type: "Energy", amount: 1, before: 0, balance: 50, cost: 10, accepted: true };
 	const s = await fixture({ energy: 0, capacity: 100, balance: 0, ledger: JSON.stringify({ spent: 0, pending }) });
 	s.account.date = new Date(1600 * 1000).toUTCString();
+	await s.nativeRead();
 	await s.node("auto-verify").events.click();
 	assert.match(s.node("auto-diagnostic").textContent, /avant 0 \/ attendu 20 \/ observé 0/);
-	assert.equal(s.node("auto-reconcile").hidden, true);
 	assert.equal(purchaseLedger(s).spent, 0);
 	s.account.energy = 20;
+	await s.nativeRead();
 	await s.node("auto-verify").events.click();
 	assert.equal(purchaseLedger(s).spent, 10);
-	assert.equal(purchaseLedger(s).history[0].resolution, "confirmed");
-	assert.deepEqual(s.purchases, []);
 });
 
-test("un refus explicite est enregistré sans dépense et le délai serveur est conservé", async () => {
-	const s = await fixture({ energy: 0, balance: 100, settings: { automaticPurchases: automatic(["EnergyCapacity"]) } });
-	s.account.purchaseResponses.push({ status: 429, headers: { "Retry-After": "30" } });
-	const run = s.bot.start();
-	await flush();
-	const ledger = purchaseLedger(s);
-	assert.equal(ledger.spent, 0);
-	assert.equal(ledger.pending, null);
-	assert.equal(ledger.history[0].httpStatus, 429);
-	assert.equal(ledger.history[0].resolution, "refused");
-	assert.ok(ledger.retryAt > 0);
-	s.bot.stop();
-	await run;
-	await assert.rejects(() => s.bot.buyEnergyCapacity(1), /délai imposé/);
-	assert.equal(s.purchases.length, 1);
+test("un délai serveur historique reste respecté sans nouvel envoi", async () => {
+	const retryAt = Date.now() + 60000;
+	const history = [{ ...historicalCapacity(), httpStatus: 429, resolution: "refused", resolvedAt: 1 }];
+	const s = await fixture({ capacity: 1290, balance: 810, ledger: journalFor(null, { retryAt, history }),
+		settings: { automaticPurchases: automatic(["EnergyCapacity"]) } });
+	assert.match((await diagnose(s)).reason, /délai serveur/);
+	s.elapse(61000);
+	assert.equal((await diagnose(s)).proposal.cost, 50);
+	assert.deepEqual(purchaseLedger(s).history, history);
 });
 
-test("une erreur de stockage ne réinitialise pas le journal et interdit l’envoi", async () => {
-	const journal = JSON.stringify({ spent: 100, pending: null });
-	const s = await fixture({ energy: 0, balance: 100, ledger: journal, settings: { automaticPurchases: automatic(["EnergyCapacity"]) } });
+test("une erreur de stockage ne réinitialise pas le journal et le conseil reste bloqué", async () => {
+	const raw = journalFor();
+	const s = await fixture({ balance: 810, ledger: raw, settings: { automaticPurchases: automatic(["EnergyCapacity"]) } });
 	s.storage.purchaseReadError = true;
-	const run = s.bot.start();
-	await flush();
-	assert.deepEqual(s.purchases, []);
-	s.bot.stop();
-	await run;
+	assert.equal(await s.bot.purchaseDebug(), null);
+	assert.match(s.node("auto-message").textContent, /illisible/);
 	s.storage.purchaseReadError = false;
-	assert.equal(s.storage.getItem(settingsKey + "_purchases_7"), journal);
-	s.storage.purchaseWriteError = true;
-	const retry = s.bot.start();
-	await flush();
-	assert.deepEqual(s.purchases, []);
-	s.bot.stop();
-	await retry;
-	assert.equal(s.storage.getItem(settingsKey + "_purchases_7"), journal);
+	assert.equal(s.storage.getItem(settingsKey + "_purchases_7"), raw);
 });
 
-test("le cas réel historique de la v1.1.17 est archivé sans débit fictif ni réactivation", async () => {
-	const pending = { type: "EnergyCapacity", amount: 1, before: 1285, balance: 294 * 5, cost: 50 };
-	const config = automatic(["EnergyCapacity"], { reserve: 12 });
-	const s = await fixture({ energy: 0, capacity: 1290, balance: 810, ledger: JSON.stringify({ spent: 15350, pending }),
-		settings: { automaticPurchases: config, drawingStrategy: "top-down", maxBatchSize: 13 } });
-	assert.match(s.node("auto-diagnostic").textContent, /avant 294 Pixels \/ attendu 244 Pixels \/ observé 810 Pixels/);
-	assert.match(s.node("auto-diagnostic").textContent, /avant 1\s285 \/ attendu 1\s290 \/ observé 1\s290/);
-	assert.match(s.node("auto-diagnostic").textContent, /réponse inconnue/);
-	assert.equal(s.node("auto-reconcile").hidden, true);
-	assert.equal(s.node("auto-archive").hidden, false);
-	assert.equal(s.node("auto-uncertain").textContent, "50 Pixels");
-	await s.node("auto-verify").events.click();
-	assert.deepEqual(purchaseLedger(s).pending, pending);
+test("la migration v1.1.17 conserve les dépenses et permet l’archivage explicite", async () => {
+	const pending = historicalCapacity();
+	const s = await fixture({ capacity: 1290, balance: 810, ledger: journalFor(pending), settings: { automaticPurchases: automatic(["EnergyCapacity"]), drawingStrategy: "top-down" } });
 	await s.node("auto-archive").events.click();
-	assert.equal(s.confirmations.length, 1);
-	assert.match(s.confirmations[0], /Résultat indéterminé/);
 	const ledger = purchaseLedger(s);
 	assert.equal(ledger.spent, 15350);
 	assert.equal(ledger.pending, null);
 	assert.equal(ledger.suspended, true);
-	assert.equal(ledger.history.length, 1);
-	const archived = ledger.history[0];
-	for (const [key, value] of Object.entries(pending)) assert.equal(archived[key], value);
-	assert.equal(archived.resolution, "indeterminate");
-	assert.ok(archived.resolvedAt >= archived.observation.observedAt);
-	assert.equal(archived.observation.balance, 810 * 5);
-	assert.equal(archived.observation.expectedBalance, 244 * 5);
-	assert.equal(archived.observation.expected, 1290);
-	assert.equal(archived.observation.observed, 1290);
-	assert.equal(archived.observation.exactDebit, false);
-	assert.equal(s.node("auto-spent").textContent, "15 350 Pixels");
-	assert.equal(s.node("auto-uncertain").textContent, "50 Pixels");
-	assert.match(s.node("auto-archived").textContent, /Résultat indéterminé/);
-	assert.equal(s.node("auto-resume").hidden, false);
-	assert.equal(s.node("auto-archive").hidden, true);
+	assert.equal(ledger.history[0].resolution, "indeterminate");
+	assert.equal(ledger.history[0].observation.balance, 4050);
+	assert.equal(ledger.history[0].observation.expectedBalance, 1220);
 	assert.equal(s.bot.settings().automaticPurchases.accountId, null);
-	const stored = JSON.parse(s.storage.getItem(settingsKey));
-	assert.equal(stored.automaticPurchases.accountId, null);
-	assert.equal(stored.automaticPurchases.reserve, 12);
-	assert.equal(stored.drawingStrategy, "top-down");
-	assert.equal(stored.maxBatchSize, 13);
-	await s.node("auto-archive").events.click();
-	assert.deepEqual(purchaseLedger(s), ledger);
-	await assert.rejects(() => s.bot.buyEnergyCapacity(1), /suspendus après archivage/);
-	assert.deepEqual(s.purchases, []);
-	const restarted = await fixture({ energy: 0, capacity: 1290, balance: 810, ledger: JSON.stringify(ledger), settings: stored });
-	assert.equal(restarted.node("auto-uncertain").textContent, "50 Pixels");
-	assert.match(restarted.node("auto-archived").textContent, /attendu 244 Pixels \/ observé 810 Pixels/);
-	assert.equal(restarted.node("auto-resume").hidden, false);
-	const run = restarted.bot.start();
-	await flush();
-	assert.deepEqual(restarted.purchases, []);
-	assert.equal(restarted.node("auto-resume").disabled, true);
-	restarted.bot.stop();
-	await run;
+	assert.equal(s.bot.settings().drawingStrategy, "top-down");
+	const restarted = await fixture({ capacity: 1290, balance: 810, ledger: JSON.stringify(ledger),
+		settings: JSON.parse(s.storage.getItem(settingsKey)) });
+	assert.equal((await diagnose(restarted)).suspended, true);
 	await restarted.node("auto-resume").events.click();
-	assert.equal(restarted.confirmations.length, 1);
-	assert.deepEqual(restarted.purchases, []);
 	assert.equal(purchaseLedger(restarted).suspended, false);
-	assert.equal(purchaseLedger(restarted).spent, 15350);
-	assert.deepEqual(purchaseLedger(restarted).history, ledger.history);
-	assert.equal(restarted.bot.settings().automaticPurchases.accountId, 7);
-	const painting = restarted.bot.start();
-	await flush();
-	assert.equal(restarted.purchases.length, 1);
-	assert.equal(restarted.account.capacity, 1295);
-	assert.equal(restarted.account.balance, 760);
-	assert.equal(purchaseLedger(restarted).spent, 15400);
-	assert.equal(purchaseLedger(restarted).history[1].before, 1290);
-	assert.deepEqual(purchaseLedger(restarted).history[0], archived);
-	restarted.bot.stop();
-	await painting;
+	assert.equal(restarted.bot.settings().automaticPurchases.accountId, null);
+	assert.equal((await diagnose(restarted)).proposal.before, 1290);
+	assert.deepEqual(restarted.purchases, []);
 });
 
-test("la migration v1.1.18 conserve toutes les écritures et réserve le coût incertain dans le plafond limité", async () => {
-	const previous = { type: "EnergyCapacity", amount: 1, balance: 1000, before: 1280, cost: 50,
-		accepted: true, httpStatus: 200, resolvedAt: 123, resolution: "confirmed", observation: { expected: 1285, observed: 1285 } };
-	const pending = { type: "EnergyCapacity", amount: 1, before: 1285, balance: 1470, cost: 50, accepted: false,
-		httpStatus: 0, startedAt: 456 };
-	const config = automatic(["EnergyCapacity"], { policy: "limited", limit: 15400 });
-	const s = await fixture({ energy: 0, capacity: 1290, balance: 810,
-		ledger: JSON.stringify({ spent: 15350, pending, history: [previous], retryAt: 1 }),
-		settings: { automaticPurchases: config } });
+test("la migration v1.1.18 préserve l’intégralité des écritures confirmées", async () => {
+	const previous = { ...historicalCapacity({ before: 1280, accepted: true, httpStatus: 200 }), resolution: "confirmed", resolvedAt: 123 };
+	const pending = historicalCapacity({ httpStatus: 0, accepted: false, startedAt: 456 });
+	const s = await fixture({ capacity: 1290, balance: 810, ledger: journalFor(pending, { history: [previous], retryAt: 1 }) });
 	await s.node("auto-archive").events.click();
-	assert.equal(purchaseLedger(s).retryAt, 1);
 	assert.deepEqual(purchaseLedger(s).history[0], previous);
 	assert.equal(purchaseLedger(s).history[1].startedAt, 456);
-	assert.equal(purchaseLedger(s).history[1].httpStatus, 0);
-	await s.node("auto-resume").events.click();
-	const run = s.bot.start();
-	await flush();
-	assert.deepEqual(s.purchases, []);
-	assert.match(s.node("auto-message").textContent, /plafond cumulé/i);
-	s.bot.stop();
-	await run;
-	assert.equal(purchaseLedger(s).spent, 15350);
-	assert.equal(purchaseLedger(s).history.length, 2);
+	assert.equal(purchaseLedger(s).retryAt, 1);
 });
 
-test("un refus explicite, une lecture invalide ou un résultat désormais confirmable ne permet pas l’archivage", async () => {
-	const base = { type: "EnergyCapacity", amount: 1, before: 1285, balance: 1470, cost: 50 };
-	for (const status of [401, 402, 403, 429, 500]) {
-		const pending = { ...base, httpStatus: status, accepted: false };
-		const journal = JSON.stringify({ spent: 15350, pending });
-		const s = await fixture({ capacity: 1290, balance: 810, ledger: journal });
-		assert.equal(s.node("auto-archive").hidden, true);
-		await s.node("auto-archive").events.click();
-		assert.equal(s.storage.getItem(settingsKey + "_purchases_7"), journal);
-		assert.equal(s.confirmations.length, 0);
-		assert.deepEqual(s.purchases, []);
-	}
-	const journal = JSON.stringify({ spent: 15350, pending: base });
-	const s = await fixture({ capacity: 1290, balance: 810, ledger: journal });
-	assert.equal(s.node("auto-archive").hidden, false);
-	s.account.status = 503;
+test("l’archivage annulé et la réactivation refusée conservent le journal", async () => {
+	const raw = journalFor(historicalCapacity());
+	const s = await fixture({ capacity: 1290, balance: 810, ledger: raw, allow: false });
 	await s.node("auto-archive").events.click();
-	assert.equal(s.storage.getItem(settingsKey + "_purchases_7"), journal);
-	s.account.status = 200;
-	s.account.id = 8;
-	await s.node("auto-archive").events.click();
-	assert.equal(s.storage.getItem(settingsKey + "_purchases_7"), journal);
-	const confirmed = await fixture({ capacity: 1290, balance: 244,
-		ledger: JSON.stringify({ spent: 15350, pending: { ...base, accepted: true } }) });
-	assert.equal(confirmed.node("auto-archive").hidden, true);
-	await confirmed.node("auto-archive").events.click();
-	assert.equal(purchaseLedger(confirmed).spent, 15350);
-	assert.ok(purchaseLedger(confirmed).pending);
-	assert.equal(confirmed.confirmations.length, 0);
-});
-
-test("l’archivage annulé, le verrou occupé et un changement de compte conservent la transaction", async () => {
-	const pending = { type: "EnergyCapacity", amount: 1, before: 1285, balance: 1470, cost: 50 };
-	const journal = JSON.stringify({ spent: 15350, pending });
-	const s = await fixture({ capacity: 1290, balance: 810, ledger: journal, allow: false });
-	await s.node("auto-archive").events.click();
-	assert.equal(s.confirmations.length, 1);
-	assert.equal(s.storage.getItem(settingsKey + "_purchases_7"), journal);
-	const release = s.holdPurchaseLock();
-	await s.node("auto-archive").events.click();
-	assert.match(s.node("auto-message").textContent, /déjà en cours/);
-	assert.equal(s.confirmations.length, 1);
-	release();
-	let finish;
-	s.account.delayedReads = [new Promise((resolve) => { finish = resolve; })];
-	const archive = s.node("auto-archive").events.click();
-	await flush();
-	s.setAccountId(8);
-	finish();
-	await archive;
-	assert.equal(s.confirmations.length, 1);
-	assert.equal(s.storage.getItem(settingsKey + "_purchases_7"), journal);
-	assert.equal(s.storage.getItem(settingsKey + "_purchases_8"), null);
-	assert.deepEqual(s.purchases, []);
-});
-
-test("la suspension survit à une autorisation obsolète et la reprise requiert un consentement distinct", async () => {
-	const pending = { type: "EnergyCapacity", amount: 1, before: 1285, balance: 1470, cost: 50 };
-	const config = automatic(["EnergyCapacity"]);
-	const first = await fixture({ capacity: 1290, balance: 810, ledger: JSON.stringify({ spent: 15350, pending }),
-		settings: { automaticPurchases: config } });
-	await first.node("auto-archive").events.click();
-	const archived = JSON.stringify(purchaseLedger(first));
-	// Un autre onglet peut encore avoir enregistré l’ancienne autorisation.
-	const s = await fixture({ energy: 0, capacity: 1290, balance: 810, ledger: archived, allow: false,
-		settings: { automaticPurchases: config } });
-	const run = s.bot.start();
-	await flush();
-	assert.deepEqual(s.purchases, []);
-	assert.match(s.node("auto-message").textContent, /réautorisation explicite/i);
-	await s.node("auto-resume").events.click();
-	assert.equal(s.confirmations.length, 0);
-	s.bot.stop();
-	await run;
-	await s.node("auto-resume").events.click();
-	assert.equal(s.confirmations.length, 1);
-	assert.equal(s.storage.getItem(settingsKey + "_purchases_7"), archived);
-	assert.deepEqual(s.purchases, []);
-});
-
-test("la réautorisation respecte le verrou, le délai serveur et les réglages partagés", async () => {
-	const pending = { type: "EnergyCapacity", amount: 1, before: 1285, balance: 1470, cost: 50 };
-	const retryAt = Date.now() + 60000;
-	const s = await fixture({ energy: 0, capacity: 1290, balance: 810,
-		ledger: JSON.stringify({ spent: 15350, pending, retryAt }), settings: { automaticPurchases: automatic(["EnergyCapacity"]) } });
-	await s.node("auto-archive").events.click();
-	const archived = JSON.stringify(purchaseLedger(s));
-	await s.node("auto-resume").events.click();
-	assert.equal(s.storage.getItem(settingsKey + "_purchases_7"), archived);
-	assert.equal(s.confirmations.length, 1);
-	s.elapse(61000);
-	const release = s.holdPurchaseLock();
-	await s.node("auto-resume").events.click();
-	assert.equal(s.storage.getItem(settingsKey + "_purchases_7"), archived);
-	assert.equal(s.confirmations.length, 1);
-	release();
-	const settingsFromOtherTab = JSON.parse(s.storage.getItem(settingsKey));
-	settingsFromOtherTab.drawingStrategy = "left-right";
-	s.storage.setItem(settingsKey, JSON.stringify(settingsFromOtherTab));
-	await s.node("auto-resume").events.click();
-	assert.equal(s.confirmations.length, 2);
-	assert.equal(purchaseLedger(s).suspended, false);
-	assert.equal(purchaseLedger(s).retryAt, retryAt);
-	assert.equal(JSON.parse(s.storage.getItem(settingsKey)).drawingStrategy, "left-right");
-	assert.deepEqual(s.purchases, []);
-});
-
-test("une recharge et la même couleur archivées restent protégées contre la répétition", async () => {
-	for (const type of ["Energy", "ExtraColor"]) {
-		const amount = type === "Energy" ? 1 : 0x123456;
-		const pending = { type, amount, before: type === "Energy" ? 0 : null, balance: 1470,
-			cost: type === "Energy" ? 10 : 100, httpStatus: 0 };
-		const s = await fixture({ energy: 0, capacity: 1290, balance: 810, pixels: 1,
-			template: new Uint8Array(type === "Energy" ? [255, 255, 255, 255] : [0x12, 0x34, 0x56, 255]),
-			ledger: JSON.stringify({ spent: 15350, pending }), settings: { automaticPurchases: automatic([type]) } });
-		await s.node("auto-archive").events.click();
-		await s.node("auto-resume").events.click();
-		if (type === "ExtraColor") await assert.rejects(() => s.bot.buyColor("#123456"), /pourrait répéter/);
-		const run = s.bot.start();
-		await flush();
-		assert.deepEqual(s.purchases, []);
-		assert.match(s.node("auto-message").textContent, /pourrait répéter/);
-		s.bot.stop();
-		await run;
-		assert.equal(purchaseLedger(s).history.length, 1);
-	}
-});
-
-test("un achat archivé sans effet durable ne peut être repris comme une nouvelle commande", async () => {
-	const pending = { type: "EnergyCapacity", amount: 1, before: 1285, balance: 1470, cost: 50, httpStatus: 0 };
-	const s = await fixture({ energy: 0, capacity: 1285, balance: 810, ledger: JSON.stringify({ spent: 15350, pending }),
+	assert.equal(s.storage.getItem(settingsKey + "_purchases_7"), raw);
+	const archived = journalFor(null, { history: [indeterminateCapacity()], suspended: true });
+	const reloaded = await fixture({ capacity: 1290, balance: 810, ledger: archived, allow: false,
 		settings: { automaticPurchases: automatic(["EnergyCapacity"]) } });
-	await s.node("auto-archive").events.click();
-	await s.node("auto-resume").events.click();
-	await assert.rejects(() => s.bot.buyEnergyCapacity(1), /pourrait répéter/);
-	const run = s.bot.start();
-	await flush();
-	assert.deepEqual(s.purchases, []);
-	assert.match(s.node("auto-message").textContent, /pourrait répéter/);
-	s.bot.stop();
-	await run;
-	assert.equal(purchaseLedger(s).history.length, 1);
-	assert.equal(purchaseLedger(s).pending, null);
-	assert.equal(purchaseLedger(s).spent, 15350);
+	await reloaded.node("auto-resume").events.click();
+	assert.equal(reloaded.storage.getItem(settingsKey + "_purchases_7"), archived);
 });
 
-test("une écriture impossible conserve l’achat en attente et interdit un nouvel envoi", async () => {
-	const pending = { type: "EnergyCapacity", amount: 1, before: 1285, balance: 1470, cost: 50 };
-	const journal = JSON.stringify({ spent: 15350, pending });
-	const s = await fixture({ energy: 0, capacity: 1290, balance: 810, ledger: journal,
+test("une archive de capacité sans effet durable ne conseille pas une répétition", async () => {
+	const s = await fixture({ capacity: 1285, balance: 810, ledger: journalFor(null, { history: [indeterminateCapacity()] }),
+		settings: { automaticPurchases: automatic(["EnergyCapacity"]) } });
+	assert.match((await diagnose(s)).reason, /pourrait répéter/);
+	assert.match((await s.bot.buyEnergyCapacity()).reason, /pourrait répéter/);
+});
+
+test("une recharge et la même couleur archivées restent protégées en assistance", async () => {
+	for (const type of ["Energy", "ExtraColor"]) {
+		const entry = { type, amount: type === "Energy" ? 1 : 0x123456, before: type === "Energy" ? 0 : null,
+			balance: 1470, cost: type === "Energy" ? 10 : 100, resolution: "indeterminate", resolvedAt: 1 };
+		const s = await fixture({ energy: 0, capacity: 1290, balance: 810, pixels: 1,
+			template: new Uint8Array([0x12, 0x34, 0x56, 255]), ledger: journalFor(null, { history: [entry] }),
+			settings: { automaticPurchases: automatic([type]) } });
+		assert.match((await diagnose(s)).reason, /pourrait répéter/);
+		assert.deepEqual(s.purchases, []);
+	}
+});
+
+test("une écriture impossible conserve l’achat historique en attente", async () => {
+	const raw = journalFor(historicalCapacity());
+	const s = await fixture({ capacity: 1290, balance: 810, ledger: raw,
 		settings: { automaticPurchases: automatic(["EnergyCapacity"]) } });
 	s.storage.purchaseWriteError = true;
 	await s.node("auto-archive").events.click();
-	assert.equal(s.storage.getItem(settingsKey + "_purchases_7"), journal);
+	assert.equal(s.storage.getItem(settingsKey + "_purchases_7"), raw);
 	assert.equal(s.bot.settings().automaticPurchases.accountId, null);
-	await assert.rejects(() => s.bot.buyEnergyCapacity(1), /reste à vérifier/);
 	assert.deepEqual(s.purchases, []);
 });
 
-test("l’absence d’un tarif exploitable bloque l’achat prioritaire", async () => {
-	const s = await fixture({ pixels: 1, balance: 100, settings: {
-		automaticPurchases: automatic(["EnergyCapacity", "Energy"]),
-	} });
-	s.shop.delete("EnergyCapacityInput");
+test("les données Christmas ne sont jamais interprétées comme les ressources World", async () => {
+	const s = await fixture({ capacity: 1300, balance: 1278, activeEvent: 2,
+		eventEnergy: [{ eventId: 2, energy: 12, maxEnergy: 30, energyRate: 5, pixels: 100 }],
+		settings: { automaticPurchases: automatic(["EnergyCapacity"]) } });
+	const view = await diagnose(s);
+	assert.equal(view.proposal.before, 1300);
+	assert.equal(view.balance, 1278);
+	assert.match(view.layer.text, /Christmas.*12 \/ 30/);
+	assert.match(s.node("auto-layer").textContent, /boutique World/);
 	await s.bot.start();
+	assert.deepEqual(s.requests, []);
+	assert.match(s.node("message").textContent, /World/);
+});
+
+test("un événement sélectionné dont les ressources ne sont pas fournies reste inconnu", async () => {
+	const s = await fixture({ activeEvent: 2, capacity: 1300, balance: 1278,
+		settings: { automaticPurchases: automatic(["EnergyCapacity"]) } });
+	assert.match((await diagnose(s)).layer.text, /énergie inconnue/);
+	assert.equal((await diagnose(s)).proposal.before, 1300);
+});
+
+test("un compte invalide ou un solde non entier ne produit aucune proposition", async () => {
+	const s = await fixture({ capacity: 1300, balance: 1278, settings: { automaticPurchases: automatic(["EnergyCapacity"]) } });
+	s.account.responseBody = { id: 7, pixels: "illisible", maxEnergy: 1300, energy: 1, energyRate: 15 };
+	await s.nativeRead();
+	assert.equal((await diagnose(s)).proposal, null);
+	s.account.status = 403;
+	await s.nativeRead();
+	assert.match((await diagnose(s)).reason, /HTTP 403/);
+});
+
+test("un diagnostic avec une palette incompatible ne suppose aucun déblocage", async () => {
+	const s = await fixture({ balance: 100, settings: { automaticPurchases: automatic(["ExtraColor"]) },
+		formatAccountColors: () => ["invalid-color"] });
+	assert.match((await diagnose(s)).reason, /palette non vérifiable/);
+});
+
+test("une limitation de la boutique native reste visible et aucun envoi n’est répété", async () => {
+	const s = await fixture({ capacity: 1300, balance: 1278, settings: { automaticPurchases: automatic(["EnergyCapacity"]) } });
+	s.account.purchaseResponses.push({ status: 429, headers: { "Retry-After": "30" } });
+	await s.nativeBuy("EnergyCapacity", 1);
+	assert.match((await diagnose(s)).reason, /HTTP 429/);
+	assert.match(s.node("auto-native").textContent, /HTTP 429/);
+	assert.equal(s.purchases.length, 1);
+	s.elapse(31000);
+	assert.equal((await diagnose(s)).proposal.before, 1300);
+	assert.equal(s.purchases.length, 1);
+});
+
+test("une réponse native perdue invalide la lecture serveur et invite à vérifier le compte", async () => {
+	const s = await fixture({ capacity: 1300, balance: 1278, settings: { automaticPurchases: automatic(["EnergyCapacity"]) } });
+	s.account.purchaseResponses.push({ throws: true, change(account) { account.capacity += 5; account.balance -= 50; } });
+	await assert.rejects(() => s.nativeBuy("EnergyCapacity", 1), /connection interrupted/);
+	const failed = await diagnose(s);
+	assert.equal(failed.verified, false);
+	assert.match(failed.reason, /Résultat natif inconnu/);
+	assert.match(s.node("auto-native").textContent, /Réponse inconnue/);
+	await s.nativeRead();
+	const observed = await diagnose(s);
+	assert.equal(observed.proposal.before, 1305);
+	assert.equal(observed.balance, 1228);
+	assert.equal(s.purchases.length, 1);
+	assert.equal(s.storage.getItem(settingsKey + "_purchases_7"), null);
+});
+
+test("le diagnostic est isolé par compte et ne révèle aucun identifiant de session", async () => {
+	const s = await fixture({ capacity: 1300, balance: 1278, ledger: journalFor(null, { history: [indeterminateCapacity()] }),
+		settings: { automaticPurchases: automatic(["EnergyCapacity"]) } });
+	assert.equal((await diagnose(s)).spent, 15350);
+	s.setAccountId(8);
+	s.account.capacity = 50;
+	s.account.balance = 200;
+	await s.nativeRead();
+	const second = await diagnose(s);
+	assert.equal(second.spent, 0);
+	assert.equal(second.uncertain, 0);
+	assert.equal(second.proposal.before, 50);
+	assert.match(second.authorization, /autre compte/);
+	assert.doesNotMatch(JSON.stringify(second), /local-fixture|tokenUser|subject|userId/);
+	assert.equal(s.storage.getItem(settingsKey + "_purchases_8"), null);
+});
+
+test("une nouvelle session du même compte exige une lecture serveur avant de confirmer l’historique", async () => {
+	const raw = journalFor(historicalCapacity({ accepted: true }));
+	const s = await fixture({ capacity: 1290, balance: 244, ledger: raw });
+	s.changeSession();
+	await s.node("auto-verify").events.click();
+	assert.equal(s.storage.getItem(settingsKey + "_purchases_7"), raw);
+	await s.nativeRead();
+	await s.node("auto-verify").events.click();
+	assert.equal(purchaseLedger(s).spent, 15400);
 	assert.deepEqual(s.purchases, []);
-	assert.match(s.node("auto-message").textContent, /non vérifiable/i);
+});
+
+test("une écriture d’autorisation provenant d’un ancien onglet est signalée sans rétablir l’envoi", async () => {
+	const s = await fixture({ capacity: 1300, balance: 1278, settings: { automaticPurchases: automatic(["EnergyCapacity"]) } });
+	const old = JSON.parse(s.storage.getItem(settingsKey));
+	old.automaticPurchases.accountId = 7;
+	s.storage.setItem(settingsKey, JSON.stringify(old));
+	const view = await diagnose(s);
+	assert.match(view.authorization, /ancienne autorisation.*rechargez/i);
+	assert.equal(s.bot.settings().automaticPurchases.accountId, null);
+	assert.deepEqual(s.purchases, []);
+});
+
+test("les raccourcis historiques ne contiennent plus de transport d’achat", async () => {
+	const s = await fixture({ balance: 1000, pixels: 1, template: new Uint8Array([0x12, 0x34, 0x56, 255]) });
+	await s.bot.buyEnergyCapacity(50);
+	await s.bot.buyAllEnergyCapacity();
+	await s.bot.buyColor("#123456");
+	await s.bot.buyMissingColors();
+	assert.deepEqual(s.purchases, []);
+	assert.doesNotMatch(source, /fetch\(["']\/MakePurchase["']/);
 });
 
 test("une observation partielle sépare les pixels confirmés, incorrects, vides et inconnus", async () => {
@@ -1387,19 +1316,19 @@ test("une palette de base illisible et un compte indisponible ne sont pas rempla
 	assert.match(base.node("message").textContent, /palette de base est indisponible/);
 });
 
-test("un achat du userscript et un achat depuis le site actualisent la palette et les compteurs", async () => {
-	const s = await fixture({
-		pixels: 3,
-		template: new Uint8Array([0x12, 0x34, 0x56, 255, 0x65, 0x43, 0x21, 255, 0xAB, 0xCD, 0xEF, 255]),
-	});
+test("un conseil du userscript et un achat natif actualisent la palette et les compteurs", async () => {
+	const s = await fixture({ pixels: 3, template: new Uint8Array([0x12, 0x34, 0x56, 255, 0x65, 0x43, 0x21, 255, 0xAB, 0xCD, 0xEF, 255]) });
 	await openPalette(s);
 	assert.equal(s.node("count").textContent, "0 / 0");
-	assert.equal(await s.bot.buyColor("#123456"), true);
-	await flush();
+	await s.bot.buyColor("#123456");
+	assert.deepEqual(s.purchases, []);
+	await s.nativeBuy("ExtraColor", 0x123456);
+	await s.triggerPagePurchase();
 	assert.match(s.node("palette-list").innerHTML, /#123456<\/strong> <small>Débloquée/);
 	assert.equal(s.node("count").textContent, "0 / 1");
 	s.account.purchaseResponses.push({ noEffect: true });
-	assert.equal(await s.bot.buyColor("#654321"), false);
+	await s.nativeBuy("ExtraColor", 0x654321);
+	await s.triggerPagePurchase();
 	assert.match(s.node("palette-list").innerHTML, /#654321<\/strong> <small>Manquante/);
 	s.account.colors.push(0xABCDEF);
 	await s.triggerPagePurchase();
@@ -1562,20 +1491,13 @@ test("une déconnexion rend la palette indisponible même si la page conserve l�
 	assert.match(s.node("palette-list").innerHTML, /Disponibilité inconnue/);
 });
 
-test("le tarif des achats automatiques utilise la taille normalisée d’une palette CSV", async () => {
-	const s = await fixture({
-		pixels: 1, balance: 0, palette: [0xFFFFFF, 0xAAAAAA, 0xBBBBBB, 0xCCCCCC, 0xDDDDDD],
-		formatAccountColors: (colors) => colors.join(", "),
-		template: new Uint8Array([0x12, 0x34, 0x56, 255]), settings: { automaticPurchases: automatic(["ExtraColor"]) },
-	});
-	const run = s.bot.start();
-	await flush();
-	assert.deepEqual(s.purchases, [{ type: "ExtraColor", amount: 0x123456 }]);
-	assert.equal(purchaseLedger(s).spent, 0);
-	await s.advance(1200);
-	await s.advance(1200);
-	await run;
-	sizes(s, 1);
+test("le tarif du conseil utilise une palette CSV normalisée et la gratuité native", async () => {
+	const s = await fixture({ pixels: 1, balance: 0, template: new Uint8Array([0x12, 0x34, 0x56, 255]),
+		formatAccountColors: (colors) => colors.join(", "), settings: { automaticPurchases: automatic(["ExtraColor"]) } });
+	const result = await diagnose(s);
+	assert.equal(result.proposal.amount, 0x123456);
+	assert.equal(result.proposal.cost, 0);
+	assert.deepEqual(s.purchases, []);
 });
 
 async function gridFixture(width, height, options = {}) {

@@ -1,5 +1,13 @@
 # Historique des versions
 
+## 1.1.20 · 2026-12-26
+
+- Audit complet du déclenchement de la v1.1.19, des quatre cartes de la boutique, du journal et des conditions publiques GeoPixels. Reproduction contrôlée de la capacité 1 300, du solde 1 278 et des dépenses historiques.
+- Remplacement de l’envoi automatique d’achats par une assistance manuelle dans la boutique native, conformément aux conditions publiques de la plateforme. Migration de l’autorisation d’envoi en information historique sous verrou.
+- Diagnostic local indépendant de la peinture, tarifs et incréments relus dans la boutique, budget et réserves, état du compte et du journal, dernière lecture serveur et réponse native observée.
+- Séparation World et Christmas. Observation passive des lectures natives et invalidation des observations après une tentative d’achat native. Conservation des anciennes transactions et clôture explicite sous verrou sur preuves vérifiées.
+- Base v1.1.19 validée par 80 tests et trois reproductions ciblées. Suite v1.1.20 de 93 tests, interface Edge et grand modèle qualifiés sur données fictives. Aucun achat réel.
+
 ## 1.1.19 · 2026-12-26
 
 - Archivage manuel des achats historiques au résultat indéterminé après lecture du compte et confirmation explicite.

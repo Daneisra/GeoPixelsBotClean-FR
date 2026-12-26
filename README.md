@@ -1,6 +1,6 @@
 # GeoPixelsBotClean-FR
 
-Version française de GhostPixel Bot Clean pour GeoPixels. La version **1.1.19** construit et surveille les images fantômes, suit leur progression et aide à gérer les couleurs et l’énergie. Le script Tampermonkey fonctionne sans serveur supplémentaire. Voir l’[historique des versions](CHANGELOG.md).
+Version française de GhostPixel Bot Clean pour GeoPixels. La version **1.1.20** construit et surveille les images fantômes, suit leur progression et aide à gérer les couleurs et l’énergie. Le script Tampermonkey fonctionne sans serveur supplémentaire. Voir l’[historique des versions](CHANGELOG.md).
 
 ## Installation
 
@@ -13,7 +13,7 @@ Installez Tampermonkey, puis ouvrez [le script du dépôt français](https://raw
 3. Choisissez les couleurs dans **Palette et filtres**, les zones à traiter sur la carte et l’ordre de traitement dans **Stratégie de dessin**.
 4. En mode **Construction**, cliquez sur **Démarrer** pour peindre. Le panneau indique si le prochain groupe attend une recharge et affiche une notification à la fin des envois.
 
-Le bouton **Acheter les couleurs manquantes** vérifie les pixels restants dans les zones sélectionnées et demande confirmation avant chaque lot de cinq couleurs au maximum. Le bouton **Augmenter la capacité d’énergie** utilise le solde de pixels disponible pour acheter des unités de capacité.
+Les boutons **Conseil couleurs manquantes** et **Conseil capacité énergétique** affichent une proposition d’achat dans le panneau. Effectuez les achats manuellement dans le profil GeoPixels.
 
 ### Palette et filtres
 
@@ -59,39 +59,54 @@ Le panneau affiche **Chargement…** jusqu’à la première lecture de l’éne
 
 Si le résultat d’un envoi est incertain, le script s’arrête. Le bouton **Démarrer** resynchronise alors la carte avant de reprendre. En cas de limitation des envois, le délai indiqué par GeoPixels est respecté avant la reprise. Utilisez un seul onglet pour peindre avec un même compte, car l’énergie est partagée entre les onglets.
 
-### Améliorations automatiques
+### Améliorations — assistance manuelle
 
-Dans **Améliorations automatiques**, cochez les achats souhaités et remontez les plus importants avec les flèches. Choisissez ensuite une politique et cliquez sur **Autoriser les achats**. L’autorisation est enregistrée pour le compte GeoPixels actif. Toute modification des réglages d’achat demande une nouvelle autorisation. Les achats sont désactivés par défaut et s’exécutent pendant la peinture, y compris pendant l’attente d’une salve.
+Les [conditions de GeoPixels](https://geopixels.net/TOS.html), sections 1(c), 1(d) et 2, limitent l’usage des scripts et interdisent les interactions automatisées avec le service. La boutique native reste l’interface d’achat. À partir de la v1.1.20, le module d’améliorations est un assistant local en lecture seule. Les raccourcis d’achat historiques ont la même fonction de conseil. Le transport d’achat automatique a été retiré. Le moteur de construction existant est hors qualification sur le service public et son utilisation est également soumise aux conditions de GeoPixels.
 
-- **Désactivé** suspend les achats automatiques.
-- **Limité** fixe un plafond cumulé par compte, conservé entre les sessions.
-- **Illimité** utilise les Pixels disponibles au-delà de la réserve. Une réserve de `0` permet de dépenser le solde disponible. Si l’amélioration prioritaire dépasse le budget, le script attend que le solde le permette.
+#### Procédure
 
-Le script lit les tarifs affichés dans la [boutique GeoPixels](https://geopixels.net/) et les données du compte. Il achète une unité à la fois. La vitesse s’arrête au minimum affiché. Pour les couleurs, il tient compte des déblocages gratuits du profil et vérifie sur la carte qu’au moins un pixel sélectionné en a besoin. La recharge de 20 points peut dépasser la capacité lorsque GeoPixels le permet. L’automatisation dépense uniquement les Pixels du jeu.
+1. Rechargez tous les onglets GeoPixels après l’installation de la v1.1.20. Les préférences et l’historique sont conservés. Une ancienne autorisation d’envoi est migrée sous verrou vers une information historique afin que la v1.1.20 ne réactive pas d’achats automatiques.
+2. Ouvrez **Améliorations — assistance manuelle**, choisissez les améliorations, leur ordre, la politique budgétaire et la réserve.
+3. Cliquez sur **Diagnostiquer les améliorations**. Le panneau affiche le solde, les dépenses historiques confirmées et incertaines, l’autorisation historique, l’état du module, la couche active, le tarif affiché, l’amélioration envisagée et les éventuels blocages. Le diagnostic utilise les données déjà disponibles et ne déclenche aucun achat, aucune requête de lecture supplémentaire ni aucune modification du journal.
+4. Si le profil natif est indicatif ou périmé, actualisez le profil GeoPixels et vérifiez les données dans la boutique. Effectuez vous-même l’achat dans **Profil → Améliorations**. Le conseil peut fonctionner pendant que la peinture est inactive.
+5. Le résultat HTTP d’un achat natif observé dans l’onglet est indiqué séparément. Après une réponse perdue ou un refus, vérifiez l’état du compte avant toute nouvelle opération. Les achats natifs externes peuvent modifier le solde, la capacité et la palette. Ils ne sont pas ajoutés aux dépenses historiques du userscript.
 
-Le panneau affiche le solde lu, l’ordre actif, le prochain achat, les dépenses confirmées et les blocages. Une confirmation automatique exige une réponse HTTP 200, le débit exact en Pixels et l’effet attendu sur le compte. Pour une recharge, la vérification utilise l’énergie déclarée par le serveur. Une tentative incertaine reste en suspens après rechargement et bloque les achats du userscript, y compris les boutons d’achat manuel, jusqu’à sa confirmation ou à son archivage suivi d’une réautorisation explicite.
+Les politiques **Désactivé**, **Limité** et **Illimité** déterminent les propositions du conseil. La réserve est déduite du solde disponible. En mode Limité, les dépenses historiques confirmées et incertaines sont comptées dans le plafond. Ce calcul est indicatif pour les achats manuels, dont la décision et la validation relèvent de la boutique native.
 
-#### Vérifier une transaction suspendue
+#### Compatibilité des améliorations et des couches
 
-1. Ouvrez **Améliorations automatiques**. Le diagnostic indique le type d’achat, le prix enregistré, le statut HTTP connu, le solde et l’amélioration avant l’envoi, attendus et observés.
-2. Cliquez sur **Vérifier la transaction** pour relire le compte, même lorsque la peinture ou les achats automatiques sont arrêtés. Si le débit et l’effet sont confirmés, le journal enregistre la dépense.
-3. Si **Confirmer l’achat vérifié** apparaît, les observations permettent un rapprochement manuel. Avec une réponse HTTP 200, une capacité, une vitesse ou une couleur compatible peut être rapprochée malgré un solde divergent. Lorsque la réponse a été perdue, un débit exact et un effet durable exact sont requis. Confirmez uniquement si vous avez vérifié que cette transaction précise a bien abouti.
-4. Si les preuves restent insuffisantes, **Archiver le résultat indéterminé** permet de clôturer une transaction après une lecture valide du compte. L’avertissement récapitule la transaction et demande une confirmation explicite. Le statut **Résultat indéterminé** conserve les valeurs initiales, les observations, la réponse connue et la date de clôture. Le coût d’une transaction en attente ou archivée au résultat indéterminé est affiché séparément des dépenses confirmées. Les coûts archivés comptent par prudence dans le plafond de la politique Limité.
-5. L’archivage retire l’autorisation des achats et suspend aussi les achats manuels du userscript. La suspension persiste après rechargement. Pour reprendre, arrêtez la peinture, vérifiez les réglages, puis cliquez sur **Réautoriser les achats** et confirmez de nouveau. La reprise utilise les informations actuelles du compte.
+Vérification du client public au 26 décembre 2026. La boutique affiche les prix ci-dessous. Le conseil lit les prix et les quantités présents dans les cartes de la boutique et signale les formats non reconnus.
 
-La commande historique archivée reste dans le journal. Une nouvelle augmentation de capacité ou de vitesse est autorisée seulement si les données réelles attestent un niveau au moins aussi avancé que celui attendu par l’achat archivé. Si un déblocage de couleur a été archivé, une nouvelle demande pour cette couleur reste bloquée. Une recharge d’énergie archivée au résultat indéterminé empêche une nouvelle recharge achetée, car son effet est temporaire et ne peut pas être vérifié durablement. Une réponse HTTP connue autre que 200, une lecture indisponible ou un compte différent empêchent l’archivage. Rechargez les onglets GeoPixels après la mise à jour pour bénéficier des mêmes protections partout.
+| Amélioration World | Tarif affiché | Condition de conseil |
+|---|---:|---|
+| Capacité +5 | 50 Pixels | Capacité actuelle valide, budget suffisant, aucune répétition d’un achat historique incertain. Aucun plafond de capacité n’a été identifié dans le client public. |
+| Vitesse −1 s | 500 Pixels | Minimum affiché de 15 s. Le minimum et la quantité sont relus dans la boutique. |
+| Recharge +20 | 10 Pixels | Énergie World valide. Une ancienne recharge indéterminée reste protégée contre une répétition. |
+| Couleur supplémentaire | 100 Pixels | Couleur absente de la palette détenue, identifiée dans le modèle ou indiquée dans le conseil ponctuel. La gratuité est retenue lorsque la boutique affiche son avis de couleur gratuite. |
 
-Les boutons de vérification, d’archivage et de réautorisation effectuent une lecture du compte et n’envoient aucun achat. La dépense rapprochée est comptabilisée une seule fois sous le verrou inter-onglets. Les dépenses cumulées et les transactions en attente des versions précédentes sont conservées. À partir de la v1.1.18, le journal local conserve également le détail des transactions résolues, leur mode de confirmation et les observations utilisées. Le dernier résultat est visible dans le panneau. Le journal reste dans le stockage du navigateur, par compte. Une erreur de lecture ou d’écriture du journal suspend les achats.
+La palette du modèle réutilise l’analyse et les zones existantes. Les pixels non observés sur la carte sont explicitement signalés afin de ne pas présenter une couleur comme nécessaire à un pixel vérifié.
 
-Si la boutique ne fournit plus de tarif lisible ou si le navigateur ne fournit pas le verrou inter-onglets, les achats automatiques sont suspendus. Effectuez les achats dans la boutique native après l’arrêt de la peinture et la résolution de toute transaction en attente. Les achats effectués directement sur le site peuvent modifier les données pendant la vérification.
+Le [client principal](https://geopixels.net/js/index.js?c=19), le [module du profil](https://geopixels.net/js/userProfile.js?c=5) et le [module événementiel](https://geopixels.net/js/eventLayer.js?c=1) distinguent la couche World de la couche Christmas. Les champs du compte World sont les suivants. `pixels` est une monnaie interne divisée par cinq, `colors` représente la palette, et `energy`, `maxEnergy`, `energyRate` et `checkedTick` décrivent les ressources. L’événement possède des entrées distinctes dans `eventEnergy`. Les cartes de la boutique et la commande native examinée concernent les améliorations World. Aucune commande d’amélioration Christmas autorisée n’a été identifiée. Le conseil affiche la couche sélectionnée et conserve le calcul World séparé. La construction existante s’arrête si la couche active devient un événement.
 
-#### Audit du client public au 25 décembre 2026
+#### Journal historique et vérification
 
-Le [client principal](https://geopixels.net/js/index.js?c=19) et le [module du profil](https://geopixels.net/js/userProfile.js?c=5) utilisent toujours les données du compte `pixels` (cinq unités internes par Pixel), `colors`, `energy`, `maxEnergy`, `energyRate` et `checkedTick`. La boutique publique affiche toujours 50 Pixels pour +5 de capacité, 10 pour +20 d’énergie, 500 pour −1 seconde jusqu’à 15 secondes et 100 par couleur payante. Le décompte de couleurs gratuites reste fondé sur 35 entrées, transparence comprise. L’événement hivernal ajoute une couche avec une énergie indépendante.
+Le journal local par compte conserve `spent`, `pending`, `history`, les dépenses indéterminées, la suspension et les délais de refus.
 
-Le client public traite HTTP 200 comme un achat favorable, puis resynchronise le compte. Les lectures publiques examinées ne fournissent pas de reçu individuel exploitable pour les achats automatiques. Une divergence du solde après des gains ou d’autres dépenses, une évolution des améliorations ou une réponse réseau perdue peuvent donc maintenir le journal en attente. La transaction réelle à l’origine du blocage signalé ne peut être identifiée qu’avec les données locales du compte. Les tests simulent les achats et les erreurs réseau sans effectuer d’achat réel.
+- **Vérifier la transaction** compare les observations d’une lecture serveur déjà obtenue aux valeurs initiales et attendues. Un profil de page indicatif ne peut pas justifier une clôture.
+- Si la réponse HTTP 200, le débit exact et l’effet attendu sont établis, la dépense est comptabilisée une seule fois.
+- Si **Confirmer l’achat vérifié** est proposé, une confirmation explicite est requise. Avec HTTP 200, un effet durable compatible peut permettre un rapprochement malgré des gains ou dépenses intermédiaires. Lorsque la réponse est inconnue, un débit exact et un effet durable exact sont requis.
+- **Archiver le résultat indéterminé** conserve les valeurs initiales, les observations et la date de clôture sans ajouter le coût aux dépenses confirmées. La suspension persiste après rechargement. Une réponse HTTP connue autre que 200 reste exclue de l’archivage manuel.
+- **Réactiver l’assistance** lève la suspension du conseil après confirmation explicite, sous le verrou inter-onglets, sans rétablir l’ancienne autorisation d’envoi.
 
-Les tests locaux se lancent avec `node --test tests/energy.test.cjs`. Ils simulent GeoPixels et Tampermonkey, y compris les réponses réseau et les achats, en utilisant uniquement des comptes fictifs.
+La lecture des tarifs et le conseil restent séparés de la mutation du journal. Lorsqu’une opération historique reste incertaine, le conseil protège la même couleur, une recharge incertaine et une capacité ou vitesse dont l’évolution durable attendue n’est pas observée. Le journal est conservé en cas de refus, d’erreur de stockage et de changement de compte.
+
+#### Audit de la v1.1.19 et qualification
+
+La reproduction contrôlée de la base `93cdbb8` identifie trois chemins de déclenchement. À l’arrêt, le calcul du prochain achat n’était pas appelé. Avec un dessin terminé ou sans pixel accessible confirmé restant, la capacité et les autres améliorations énergétiques étaient ignorées. Avec un pixel restant vérifié, le simulateur de la v1.1.19 réussissait une nouvelle augmentation de 1 300 à 1 305. L’archive 1 285 → 1 290 n’était donc pas un plafond de capacité. Le contexte exact de peinture du compte réel n’a pas été observé.
+
+La confirmation ancienne exigeait un débit exact, qui peut devenir invérifiable après des gains légitimes. Le client public traite HTTP 200 comme une réponse favorable et resynchronise le profil. Aucun reçu individuel exploitable pour les anciennes transactions n’a été identifié. Les réponses et observations natives sont distinguées du journal historique. Une réponse native perdue avec rechargement ne constitue pas un reçu d’achat.
+
+Le cas fourni est reproduit avec 1 300 de capacité, 1 278 Pixels, 15 350 Pixels confirmés et 50 Pixels incertains. Le conseil propose 1 305 pour le tarif de 50 Pixels, même à l’arrêt. Cette recette est effectuée sur un compte fictif. La base a passé ses 80 tests et trois reproductions ciblées. La suite actuelle comporte 93 tests et conserve les régressions de peinture, de palette, d’énergie, de stratégie et de maintenance. Les tests de l’ancien envoi d’achat sont adaptés à l’assistance manuelle, aux observations natives simulées et aux journaux hérités. Lancez `node --test tests/energy.test.cjs`. Aucun achat réel n’a été effectué.
 
 ### Grands modèles et progression
 
@@ -127,7 +142,7 @@ Sur le même modèle de 2,25 millions de pixels, la préparation en **Priorité 
 
 ## Stockage et session
 
-Les réglages du panneau sont enregistrés dans le stockage local de GeoPixels. Les grands modèles utilisent IndexedDB lorsque l’espace disponible dans le stockage local est insuffisant. Le script utilise la session du site pour synchroniser, peindre et effectuer les achats.
+Les réglages du panneau sont enregistrés dans le stockage local de GeoPixels. Les grands modèles utilisent IndexedDB lorsque l’espace disponible dans le stockage local est insuffisant. Le script utilise la session du site pour les fonctionnalités existantes de synchronisation et de construction. Le module d’améliorations observe les données disponibles localement et les réponses natives afin de proposer un conseil d’achat.
 
 Le bouton **Connecter le moniteur** est facultatif. Il transmet l’identifiant du compte et le jeton de session à GhostPixel Monitor sur `127.0.0.1:47631` lorsque vous cliquez dessus.
 
