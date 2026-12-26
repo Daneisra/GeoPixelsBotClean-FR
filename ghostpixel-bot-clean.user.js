@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         GhostPixel Bot Clean
 // @namespace    https://github.com/Fox3225/GeoPixelsBotClean
-// @version      1.1.18
+// @version      1.1.19
 // @description  Script GeoPixels pour peindre des images fantômes, synchroniser la progression, recevoir une notification de fin, gérer les priorités de couleurs, acheter les couleurs manquantes et augmenter la capacité d’énergie.
 // @author       Fox3225 + Codex
 // @match        https://geopixels.net/*
@@ -22,7 +22,7 @@
 	"use strict";
 
 	const win = typeof unsafeWindow !== "undefined" ? unsafeWindow : window;
-	const VERSION = "1.1.18";
+	const VERSION = "1.1.19";
 	const ACCOUNT_MONITOR_URL = "http://127.0.0.1:47631/connect";
 	const TILE_SIZE = 1000;
 	const TILE_BATCH_SIZE = 9;
@@ -140,7 +140,7 @@
 	let hadPendingTargets = false;
 	let purchaseInFlight = false;
 	const autoPurchases = { balance: null, spent: 0, next: "", message: "", retryAt: 0,
-		accountId: null, diagnostic: null, lastTransaction: "", verifying: false };
+		accountId: null, diagnostic: null, lastTransaction: "", uncertain: 0, suspended: false, archived: "", verifying: false };
 	const purchaseEvents = [];
 	const paletteView = { image: null, histogram: null, page: 0, request: 0, timer: null, accountId: null };
 	const ui = {};
@@ -1498,11 +1498,20 @@
 		if (accountId !== null) return send();
 		const manualAccount = getAuthPayload().userId;
 		if (!(manualAccount > 0)) return send();
-		const checkAndSend = () => {
+		const checkAndSend = async () => {
 			if (getAuthPayload().userId !== manualAccount) throw new Error("Le compte GeoPixels a changé.");
 			const ledger = readAutomaticPurchaseLedger(manualAccount);
 			if (ledger.pending) throw new Error("Un achat reste à vérifier dans Améliorations automatiques.");
+			if (ledger.suspended) throw new Error("Achats suspendus après archivage. Réautorisez-les explicitement.");
 			if (Date.now() < (ledger.retryAt || 0)) throw new Error("Attendez la fin du délai imposé par GeoPixels.");
+			const archived = indeterminatePurchases(ledger).filter((entry) => entry.type === type);
+			if (archived.length) {
+				const reading = await fetchEnergySnapshot();
+				if (getAuthPayload().userId !== manualAccount || !getAuthPayload().token ||
+					archivedPurchaseConflict(archived, type, type === "ExtraColor" ? toColorId(amount) : amount, reading)) {
+					throw new Error("Cet achat pourrait répéter une transaction archivée au résultat indéterminé.");
+				}
+			}
 			return send();
 		};
 		const locks = window.navigator?.locks;
@@ -1987,15 +1996,56 @@
 		}
 		if (!Number.isSafeInteger(ledger?.spent) || ledger.spent < 0 ||
 			(ledger.history != null && !Array.isArray(ledger.history))) throw new Error("Historique des achats illisible.");
-		const pending = ledger.pending;
-		if (pending != null && (!Object.hasOwn(AUTO_UPGRADES, pending.type) ||
-			!Number.isSafeInteger(pending.balance) || pending.balance < 0 ||
-			!Number.isSafeInteger(pending.cost * 5) || !Number.isInteger(pending.cost) || pending.cost < 0 || pending.cost * 5 > pending.balance ||
-			(pending.type === "ExtraColor" ? !Number.isInteger(pending.amount) || pending.amount < 0 || pending.amount > 0xFFFFFF
-				: pending.amount !== 1 || !Number.isSafeInteger(pending.before) || pending.before < 0))) {
+		if (ledger.pending != null && !validPurchaseEntry(ledger.pending)) {
 			throw new Error("Transaction en attente illisible. Historique conservé.");
 		}
+		if (ledger.suspended != null && typeof ledger.suspended !== "boolean") {
+			throw new Error("État de suspension illisible. Historique conservé.");
+		}
+		if (indeterminatePurchases(ledger).some((entry) => !validPurchaseEntry(entry)) ||
+			!Number.isSafeInteger(ledger.spent + uncertainPurchaseTotal(ledger) + (ledger.pending?.cost ?? 0))) {
+			throw new Error("Historique des transactions indéterminées illisible. Journal conservé.");
+		}
 		return ledger;
+	}
+
+	function validPurchaseEntry(entry) {
+		return entry && Object.hasOwn(AUTO_UPGRADES, entry.type) &&
+			Number.isSafeInteger(entry.balance) && entry.balance >= 0 &&
+			Number.isSafeInteger(entry.cost * 5) && Number.isInteger(entry.cost) && entry.cost >= 0 && entry.cost * 5 <= entry.balance &&
+			(entry.type === "ExtraColor" ? Number.isInteger(entry.amount) && entry.amount >= 0 && entry.amount <= 0xFFFFFF
+				: entry.amount === 1 && Number.isSafeInteger(entry.before) && entry.before >= 0);
+	}
+
+	function indeterminatePurchases(ledger) {
+		return (ledger.history ?? []).filter((entry) => entry?.resolution === "indeterminate");
+	}
+
+	function uncertainPurchaseTotal(ledger) {
+		return indeterminatePurchases(ledger).reduce((total, entry) => total + entry.cost, 0);
+	}
+
+	function archivedPurchaseConflict(archived, type, amount, reading) {
+		return archived.some((entry) => entry.type === type &&
+			(type === "ExtraColor" ? entry.amount === amount : !pendingPurchaseObservation(entry, reading).durableEffect));
+	}
+
+	function persistPurchaseAuthorization(accountId, authorized) {
+		// Modifier uniquement l’autorisation dans les réglages partagés avec les autres onglets.
+		const storage = purchaseLedgerStorage();
+		const stored = JSON.parse(storage.getItem(SETTINGS_KEY) ?? "{}");
+		if (!stored || typeof stored !== "object" || Array.isArray(stored)) throw new Error("Réglages illisibles.");
+		const config = settings.automaticPurchases;
+		if (authorized && JSON.stringify(normalizeAutomaticPurchases(stored.automaticPurchases)) !== JSON.stringify(config)) {
+			throw new Error("Réglages modifiés dans un autre onglet. Rechargez la page.");
+		}
+		if (authorized || stored.automaticPurchases?.accountId === accountId) {
+			stored.automaticPurchases = { ...stored.automaticPurchases, accountId: authorized ? accountId : null };
+			const value = JSON.stringify(stored);
+			storage.setItem(SETTINGS_KEY, value);
+			if (storage.getItem(SETTINGS_KEY) !== value) throw new Error("Impossible d’enregistrer l’autorisation.");
+		}
+		if (authorized || config.accountId === accountId) config.accountId = authorized ? accountId : null;
 	}
 
 	function writeAutomaticPurchaseLedger(accountId, ledger) {
@@ -2095,12 +2145,15 @@
 		const exactDebit = balance !== null && balance === expectedBalance;
 		const accepted = pending.accepted === true && (pending.httpStatus == null || pending.httpStatus === 200);
 		const unknownResponse = pending.accepted !== true && (pending.httpStatus == null || pending.httpStatus === 0);
+		const confirmable = accepted && exactDebit && exactEffect;
 		return {
 			balance, expectedBalance, expected, observed, exactDebit, exactEffect, durableEffect,
 			status: reading?.status ?? null,
 			readReason: reading?.reason ?? null,
 			observedAt: reading ? Date.now() : null,
-			confirmable: accepted && exactDebit && exactEffect,
+			confirmable,
+			archivable: !confirmable && (accepted || unknownResponse) && reading?.status === 200 &&
+				balance !== null && observed !== null,
 			// Une réponse perdue requiert à la fois un débit exact, un effet durable et une attestation.
 			manual: balance !== null && durableEffect && (accepted || (unknownResponse && exactDebit && exactEffect)),
 		};
@@ -2114,8 +2167,8 @@
 		return pending.type === "ExtraColor" ? "Couleur " + colorHex(pending.amount) : AUTO_UPGRADES[pending.type].label;
 	}
 
-	function purchaseDiagnostic(pending, reading) {
-		const observation = pendingPurchaseObservation(pending, reading);
+	function purchaseDiagnostic(pending, reading, archived = false) {
+		const observation = archived ? pending.observation : pendingPurchaseObservation(pending, reading);
 		const money = (value) => value === null ? "inconnu" : numberFormat.format(value / 5) + " Pixels";
 		const value = (amount) => amount === null ? "inconnu" : typeof amount === "boolean"
 			? (amount ? "débloquée" : "absente") : numberFormat.format(amount) + (pending.type === "FasterRecharge" ? " s" : "");
@@ -2133,9 +2186,10 @@
 				"Lecture du compte — " + (observation.status ? "HTTP " + observation.status : "indisponible") +
 					(observation.observedAt ? " · " + new Date(observation.observedAt).toLocaleTimeString("fr-FR") : "") +
 					(observation.readReason ? " · " + observation.readReason : ""),
-				observation.confirmable ? "Débit et effet vérifiés. Cliquez sur Vérifier." :
-					observation.manual ? "Éléments compatibles. Une confirmation manuelle est possible après vérification." :
-						"Preuves insuffisantes. Transaction conservée et achats suspendus.",
+				archived ? "Résultat indéterminé · clôture " + new Date(pending.resolvedAt).toLocaleString("fr-FR") :
+					observation.confirmable ? "Débit et effet vérifiés. Cliquez sur Vérifier." :
+						observation.manual ? "Éléments compatibles. Une confirmation manuelle est possible après vérification." :
+							"Preuves insuffisantes. Transaction conservée et achats suspendus.",
 			].join("\n"),
 		};
 	}
@@ -2143,14 +2197,20 @@
 	function showPurchaseLedger(accountId, ledger, reading) {
 		autoPurchases.accountId = accountId;
 		autoPurchases.spent = ledger.spent;
+		autoPurchases.uncertain = uncertainPurchaseTotal(ledger) + (ledger.pending?.cost ?? 0);
+		const previouslySuspended = autoPurchases.suspended;
+		autoPurchases.suspended = ledger.suspended === true;
+		const archived = indeterminatePurchases(ledger).at(-1);
+		autoPurchases.archived = archived?.observation ? purchaseDiagnostic(archived, null, true).text : "";
 		const balance = automaticBalance(reading?.data);
 		autoPurchases.balance = balance === null ? null : Math.floor(balance / 5);
 		const previouslyPending = autoPurchases.diagnostic !== null;
 		autoPurchases.diagnostic = ledger.pending ? purchaseDiagnostic(ledger.pending, reading) : null;
 		if (ledger.pending) autoPurchases.message = "Achat précédent non confirmé. Achats automatiques suspendus.";
-		else if (previouslyPending) autoPurchases.message = "";
+		else if (autoPurchases.suspended) autoPurchases.message = "Transaction archivée.";
+		else if (previouslyPending || previouslySuspended) autoPurchases.message = "";
 		const last = ledger.history?.at(-1);
-		const resolutions = { confirmed: "confirmé", manual: "confirmé manuellement", refused: "refusé", notSent: "non envoyé" };
+		const resolutions = { confirmed: "confirmé", manual: "confirmé manuellement", refused: "refusé", notSent: "non envoyé", indeterminate: "Résultat indéterminé" };
 		autoPurchases.lastTransaction = last && Object.hasOwn(AUTO_UPGRADES, last.type) && resolutions[last.resolution]
 			? "Dernière transaction — " + purchaseLabel(last) + " · " + resolutions[last.resolution] + " · " + new Date(last.resolvedAt).toLocaleString("fr-FR") : "";
 	}
@@ -2158,35 +2218,41 @@
 	function refreshPurchaseLedger(accountId, reading) {
 		const auth = getAuthPayload();
 		if (!auth.token || auth.userId !== accountId || !(accountId > 0)) {
-			Object.assign(autoPurchases, { accountId: null, spent: 0, balance: null, diagnostic: null, lastTransaction: "", message: "", next: "" });
+			Object.assign(autoPurchases, { accountId: null, spent: 0, balance: null, diagnostic: null, lastTransaction: "", uncertain: 0, suspended: false, archived: "", message: "", next: "" });
 		} else {
 			if (autoPurchases.accountId !== accountId) Object.assign(autoPurchases, { message: "", next: "", retryAt: 0 });
 			try {
 				showPurchaseLedger(accountId, readAutomaticPurchaseLedger(accountId), reading);
 			} catch (error) {
-				Object.assign(autoPurchases, { accountId, spent: null, balance: null, diagnostic: null, lastTransaction: "", message: error.message, next: "" });
+				Object.assign(autoPurchases, { accountId, spent: null, balance: null, diagnostic: null, lastTransaction: "", uncertain: null, suspended: false, archived: "", message: error.message, next: "" });
 			}
 		}
 		renderAutomaticPurchases();
 	}
 
-	function recordAutomaticPurchase(accountId, ledger, reading, resolution = "confirmed") {
+	function recordAutomaticPurchase(accountId, ledger, reading, resolution = "confirmed", observation = null) {
 		const pending = ledger.pending;
 		const confirmed = resolution === "confirmed" || resolution === "manual";
 		const spent = ledger.spent + (confirmed ? pending.cost : 0);
 		if (!Number.isSafeInteger(spent)) throw new Error("Historique des achats hors limites.");
 		const history = [...(ledger.history ?? []), {
 			...pending, resolution, resolvedAt: Date.now(),
-			observation: confirmed ? pendingPurchaseObservation(pending, reading) : null,
+			observation: confirmed || resolution === "indeterminate" ? (observation ?? pendingPurchaseObservation(pending, reading)) : null,
 		}];
 		const saved = { ...ledger, spent, pending: null, history };
+		if (!Number.isSafeInteger(spent + uncertainPurchaseTotal(saved))) throw new Error("Dépenses incertaines hors limites.");
+		if (resolution === "indeterminate") {
+			// Révoquer avant de clôturer pour protéger aussi les onglets déjà ouverts.
+			persistPurchaseAuthorization(accountId, false);
+			saved.suspended = true;
+		}
 		writeAutomaticPurchaseLedger(accountId, saved);
 		const auth = getAuthPayload();
 		if (auth.token && auth.userId === accountId) showPurchaseLedger(accountId, saved, reading);
 		return confirmed && pending.type === "ExtraColor";
 	}
 
-	async function verifyPendingPurchase(manual = false) {
+	async function verifyPendingPurchase(action = "verify") {
 		if (autoPurchases.verifying) return;
 		const auth = getAuthPayload();
 		const accountId = auth.userId;
@@ -2212,13 +2278,39 @@
 					updateEnergyDisplay();
 				}
 				if (!ledger.pending) {
-					updateAutomaticPurchases("Aucune transaction en attente.");
+					if (action === "resume" && ledger.suspended) {
+						const config = settings.automaticPurchases;
+						if (state.running || state.syncing || config.policy === "off" || !config.enabled.length ||
+							automaticBalance(reading.data) === null || !reading.energy || !sameAutomaticPurchaseSettings(config) ||
+							Date.now() < (ledger.retryAt || 0)) {
+							updateAutomaticPurchases("Arrêtez la peinture et vérifiez le compte, les réglages et le délai serveur avant de réautoriser.");
+							return;
+						}
+						const budget = config.policy === "limited" ? numberFormat.format(config.limit) + " Pixels au total" : "illimité";
+						if (!win.confirm("Réautoriser les futurs achats automatiques pour ce compte ?\n\n" +
+							"Budget " + budget + ", réserve de " + numberFormat.format(config.reserve) + " Pixels. " +
+							numberFormat.format(uncertainPurchaseTotal(ledger)) + " Pixels restent incertains et comptent dans le plafond limité. " +
+							"Les achats archivés restent bloqués tant qu’une répétition est possible. Aucun achat immédiat ne sera envoyé.")) return;
+						if (!getAuthPayload().token || getAuthPayload().userId !== accountId || !sameAutomaticPurchaseSettings(config)) return;
+						persistPurchaseAuthorization(accountId, true);
+						const resumed = { ...ledger, suspended: false };
+						writeAutomaticPurchaseLedger(accountId, resumed);
+						showPurchaseLedger(accountId, resumed, reading);
+						updateAutomaticPurchases("Achats réautorisés explicitement pour les futures opérations.");
+					} else {
+						updateAutomaticPurchases(ledger.suspended ? "Résultat indéterminé archivé. Réautorisation explicite requise." : "Aucune transaction en attente.");
+					}
 					return;
 				}
-				const pending = ledger.pending;
+				if (action === "resume") return;
 				const observation = autoPurchases.diagnostic.observation;
-				let resolution = observation.confirmable ? "confirmed" : null;
-				if (!resolution && manual && observation.manual && win.confirm(
+				let resolution = observation.confirmable && action !== "archive" ? "confirmed" : null;
+				if (action === "archive" && observation.archivable && win.confirm(
+					"Archiver cette transaction avec le statut Résultat indéterminé ?\n\n" +
+					autoPurchases.diagnostic.text + "\n\nLe prix restera parmi les dépenses incertaines. " +
+					"L’autorisation des achats sera retirée. Cette transaction ne sera jamais rejouée. Confirmer l’archivage ?"
+				)) resolution = "indeterminate";
+				if (!resolution && action === "manual" && observation.manual && win.confirm(
 					"Confirmer uniquement si vous avez vérifié que cet achat précis a été effectué.\n\n" +
 					autoPurchases.diagnostic.text + "\n\nLe prix enregistré sera ajouté une seule fois aux dépenses. Aucun achat ne sera envoyé. Confirmer ?"
 				)) resolution = "manual";
@@ -2226,8 +2318,9 @@
 					renderAutomaticPurchases();
 					return;
 				}
-				recordAutomaticPurchase(accountId, ledger, reading, resolution);
-				updateAutomaticPurchases(resolution === "manual" ? "Achat confirmé manuellement et journalisé." : "Achat précédent confirmé par le compte.");
+				recordAutomaticPurchase(accountId, ledger, reading, resolution, observation);
+				updateAutomaticPurchases(resolution === "indeterminate" ? "Transaction archivée." :
+					resolution === "manual" ? "Achat confirmé manuellement et journalisé." : "Achat précédent confirmé par le compte.");
 			});
 		} catch (error) {
 			updateAutomaticPurchases("Vérification impossible. Transaction conservée. " + error.message);
@@ -2256,6 +2349,10 @@
 				updateAutomaticPurchases("Achat précédent non confirmé. Achats automatiques suspendus.");
 				outcome.colorsOutstanding = ledger.pending.type === "ExtraColor";
 			}
+			return outcome;
+		}
+		if (ledger.suspended) {
+			updateAutomaticPurchases("Résultat indéterminé archivé. Réautorisation explicite requise.");
 			return outcome;
 		}
 		if (balance === null || !reading.energy) {
@@ -2304,6 +2401,10 @@
 				if (amount === undefined) continue;
 				outcome.colorsOutstanding = true;
 			}
+			if (archivedPurchaseConflict(indeterminatePurchases(ledger), type, amount, reading)) {
+				updateAutomaticPurchases("Cet achat pourrait répéter une transaction archivée au résultat indéterminé.", AUTO_UPGRADES[type].label);
+				return outcome;
+			}
 			purchase = { type, amount, before, balance, cost: quote.cost, startedAt: Date.now() };
 			break;
 		}
@@ -2318,7 +2419,7 @@
 			updateAutomaticPurchases("Solde insuffisant après déduction de la réserve.", next);
 			return outcome;
 		}
-		if (config.policy === "limited" && purchase.cost > Math.max(0, config.limit - ledger.spent)) {
+		if (config.policy === "limited" && purchase.cost > Math.max(0, config.limit - ledger.spent - uncertainPurchaseTotal(ledger))) {
 			updateAutomaticPurchases("Plafond cumulé des achats automatiques atteint.", next);
 			return outcome;
 		}
@@ -2371,7 +2472,7 @@
 		if (config.policy === "off" || !config.enabled.length) return null;
 		const accountId = getAuthPayload().userId;
 		if (config.accountId === null || config.accountId !== accountId) {
-			updateAutomaticPurchases("Autorisation requise pour ce compte.");
+			updateAutomaticPurchases(autoPurchases.suspended ? "Résultat indéterminé archivé. Réautorisation explicite requise." : "Autorisation requise pour ce compte.");
 			return null;
 		}
 		const locks = window.navigator?.locks;
@@ -3276,7 +3377,10 @@
 		if (ui.buyColors) ui.buyColors.disabled = state.running;
 		if (ui.buyCapacity) ui.buyCapacity.disabled = state.running;
 		if (ui.energyControls) ui.energyControls.disabled = state.running;
-		if (ui.autoControls) ui.autoControls.disabled = state.running;
+		if (ui.autoControls) {
+			ui.autoControls.disabled = state.running;
+			renderAutomaticPurchases();
+		}
 		if (ui.workMode) ui.workMode.disabled = state.running || state.syncing;
 		if (ui.maintenanceControls) ui.maintenanceControls.disabled = state.running;
 	}
@@ -3347,6 +3451,16 @@
 		const config = settings.automaticPurchases;
 		ui.autoBalance.textContent = autoPurchases.balance === null ? "—" : numberFormat.format(autoPurchases.balance) + " Pixels";
 		ui.autoSpent.textContent = autoPurchases.spent === null ? "—" : numberFormat.format(autoPurchases.spent) + " Pixels";
+		ui.autoUncertain.textContent = autoPurchases.uncertain === null ? "—" : numberFormat.format(autoPurchases.uncertain) + " Pixels";
+		ui.autoArchived.textContent = autoPurchases.archived;
+		ui.autoArchived.hidden = !autoPurchases.archived;
+		ui.autoArchive.hidden = !autoPurchases.diagnostic?.observation.archivable;
+		ui.autoArchive.disabled = autoPurchases.verifying;
+		ui.autoHold.hidden = !autoPurchases.suspended;
+		ui.autoResume.hidden = !autoPurchases.suspended;
+		ui.autoResume.disabled = autoPurchases.verifying || state.running || state.syncing || config.policy === "off" || !config.enabled.length;
+		ui.autoAuthorize.disabled = autoPurchases.suspended || config.policy === "off" || !config.enabled.length;
+		ui.autoAuthorize.textContent = config.accountId === null ? "Autoriser les achats" : "Retirer l’autorisation";
 		ui.autoLastTransaction.textContent = autoPurchases.lastTransaction;
 		ui.autoLastTransaction.hidden = !autoPurchases.lastTransaction;
 		ui.autoDiagnostic.textContent = autoPurchases.diagnostic?.text ?? "";
@@ -3363,11 +3477,13 @@
 
 	function bindAutomaticPurchases() {
 		ui.autoVerify.addEventListener("click", () => verifyPendingPurchase());
-		ui.autoReconcile.addEventListener("click", () => verifyPendingPurchase(true));
+		ui.autoReconcile.addEventListener("click", () => verifyPendingPurchase("manual"));
+		ui.autoArchive.addEventListener("click", () => verifyPendingPurchase("archive"));
+		ui.autoResume.addEventListener("click", () => verifyPendingPurchase("resume"));
 		const policy = ui.autoControls.querySelector("#gpc-auto-policy");
 		const reserve = ui.autoControls.querySelector("#gpc-auto-reserve");
 		const limit = ui.autoControls.querySelector("#gpc-auto-limit");
-		const authorize = ui.autoControls.querySelector("#gpc-auto-authorize");
+		const authorize = ui.autoAuthorize;
 		const rows = AUTO_UPGRADE_ORDER.map((type) => ({
 			type,
 			row: ui.autoControls.querySelector("#gpc-auto-row-" + type),
@@ -3387,8 +3503,6 @@
 				enabled.checked = config.enabled.includes(type);
 				higher.disabled = rank === 0;
 			}
-			authorize.disabled = config.policy === "off" || !config.enabled.length;
-			authorize.textContent = config.accountId === null ? "Autoriser les achats" : "Retirer l’autorisation";
 			renderAutomaticPurchases();
 		};
 		const configure = (changes) => {
@@ -3419,6 +3533,7 @@
 			});
 		}
 		authorize.addEventListener("click", () => {
+			if (autoPurchases.suspended) return;
 			const config = settings.automaticPurchases;
 			if (config.accountId !== null) {
 				configure({});
@@ -3982,8 +4097,8 @@
 			#gpc-maintenance-samples { white-space: pre-line; margin: 0 0 4px; overflow-wrap: anywhere; }
 			.gpc-auto-summary { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 3px 8px; margin: 7px 0; }
 			.gpc-auto-summary dd { margin: 0; overflow-wrap: anywhere; }
-			#gpc-auto-diagnostic { white-space: pre-line; overflow-wrap: anywhere; margin: 7px 0; }
-			#gpc-auto-reconcile { margin-top: 5px; }
+			#gpc-auto-diagnostic, #gpc-auto-archived { white-space: pre-line; overflow-wrap: anywhere; margin: 7px 0; }
+			#gpc-auto-reconcile, #gpc-auto-archive, #gpc-auto-resume { margin-top: 5px; }
 			.gpc-auto-order { display: flex; flex-direction: column; gap: 4px; margin: 7px 0; }
 			.gpc-auto-order .gpc-row { justify-content: space-between; margin-top: 0; }
 			.gpc-check {
@@ -4166,7 +4281,8 @@
 					<summary>Améliorations automatiques</summary>
 					<dl class="gpc-auto-summary">
 						<dt>Solde</dt><dd id="gpc-auto-balance"></dd>
-						<dt>Dépenses cumulées</dt><dd id="gpc-auto-spent"></dd>
+						<dt>Dépenses confirmées</dt><dd id="gpc-auto-spent"></dd>
+						<dt>Dépenses incertaines</dt><dd id="gpc-auto-uncertain"></dd>
 						<dt>Ordre actif</dt><dd id="gpc-auto-active"></dd>
 						<dt>Prochain achat</dt><dd id="gpc-auto-next"></dd>
 					</dl>
@@ -4175,6 +4291,10 @@
 					<div id="gpc-auto-diagnostic" class="gpc-muted" role="status" hidden></div>
 					<button id="gpc-auto-verify" class="gpc-btn" type="button">Vérifier la transaction</button>
 					<button id="gpc-auto-reconcile" class="gpc-btn" type="button" hidden>Confirmer l’achat vérifié</button>
+					<button id="gpc-auto-archive" class="gpc-btn" type="button" hidden>Archiver le résultat indéterminé</button>
+					<div id="gpc-auto-archived" class="gpc-muted" hidden></div>
+					<div id="gpc-auto-hold" class="gpc-muted" hidden>Achats suspendus. Une autorisation distincte est nécessaire pour reprendre.</div>
+					<button id="gpc-auto-resume" class="gpc-btn" type="button" hidden>Réautoriser les achats</button>
 					<fieldset id="gpc-auto-controls" aria-label="Améliorations automatiques">
 						<div class="gpc-energy-grid">
 							<label style="grid-column: 1 / -1;">Politique budgétaire
@@ -4309,6 +4429,12 @@
 		ui.autoDiagnostic = panel.querySelector("#gpc-auto-diagnostic");
 		ui.autoVerify = panel.querySelector("#gpc-auto-verify");
 		ui.autoReconcile = panel.querySelector("#gpc-auto-reconcile");
+		ui.autoUncertain = panel.querySelector("#gpc-auto-uncertain");
+		ui.autoArchive = panel.querySelector("#gpc-auto-archive");
+		ui.autoArchived = panel.querySelector("#gpc-auto-archived");
+		ui.autoResume = panel.querySelector("#gpc-auto-resume");
+		ui.autoHold = panel.querySelector("#gpc-auto-hold");
+		ui.autoAuthorize = panel.querySelector("#gpc-auto-authorize");
 		ui.etaText = panel.querySelector("#gpc-eta");
 		ui.free = panel.querySelector("#gpc-free");
 		ui.alpha = panel.querySelector("#gpc-alpha");

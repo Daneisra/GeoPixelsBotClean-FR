@@ -241,7 +241,7 @@ const sizes = (session, ...expected) => assert.deepEqual(session.requests, expec
 
 test("les salves par défaut attendent la pleine capacité, y compris après une augmentation", async () => {
 	const s = await fixture({ energy: 9, pixels: 15, settings: { minimized: true } });
-	assert.equal(s.bot.version, "1.1.18");
+	assert.equal(s.bot.version, "1.1.19");
 	assert.equal(s.bot.settings().energyMode, "salvos");
 	assert.equal(s.bot.settings().minimized, true);
 	const run = s.bot.start();
@@ -752,6 +752,264 @@ test("une erreur de stockage ne réinitialise pas le journal et interdit l’env
 	s.bot.stop();
 	await retry;
 	assert.equal(s.storage.getItem(settingsKey + "_purchases_7"), journal);
+});
+
+test("le cas réel historique de la v1.1.17 est archivé sans débit fictif ni réactivation", async () => {
+	const pending = { type: "EnergyCapacity", amount: 1, before: 1285, balance: 294 * 5, cost: 50 };
+	const config = automatic(["EnergyCapacity"], { reserve: 12 });
+	const s = await fixture({ energy: 0, capacity: 1290, balance: 810, ledger: JSON.stringify({ spent: 15350, pending }),
+		settings: { automaticPurchases: config, drawingStrategy: "top-down", maxBatchSize: 13 } });
+	assert.match(s.node("auto-diagnostic").textContent, /avant 294 Pixels \/ attendu 244 Pixels \/ observé 810 Pixels/);
+	assert.match(s.node("auto-diagnostic").textContent, /avant 1\s285 \/ attendu 1\s290 \/ observé 1\s290/);
+	assert.match(s.node("auto-diagnostic").textContent, /réponse inconnue/);
+	assert.equal(s.node("auto-reconcile").hidden, true);
+	assert.equal(s.node("auto-archive").hidden, false);
+	assert.equal(s.node("auto-uncertain").textContent, "50 Pixels");
+	await s.node("auto-verify").events.click();
+	assert.deepEqual(purchaseLedger(s).pending, pending);
+	await s.node("auto-archive").events.click();
+	assert.equal(s.confirmations.length, 1);
+	assert.match(s.confirmations[0], /Résultat indéterminé/);
+	const ledger = purchaseLedger(s);
+	assert.equal(ledger.spent, 15350);
+	assert.equal(ledger.pending, null);
+	assert.equal(ledger.suspended, true);
+	assert.equal(ledger.history.length, 1);
+	const archived = ledger.history[0];
+	for (const [key, value] of Object.entries(pending)) assert.equal(archived[key], value);
+	assert.equal(archived.resolution, "indeterminate");
+	assert.ok(archived.resolvedAt >= archived.observation.observedAt);
+	assert.equal(archived.observation.balance, 810 * 5);
+	assert.equal(archived.observation.expectedBalance, 244 * 5);
+	assert.equal(archived.observation.expected, 1290);
+	assert.equal(archived.observation.observed, 1290);
+	assert.equal(archived.observation.exactDebit, false);
+	assert.equal(s.node("auto-spent").textContent, "15 350 Pixels");
+	assert.equal(s.node("auto-uncertain").textContent, "50 Pixels");
+	assert.match(s.node("auto-archived").textContent, /Résultat indéterminé/);
+	assert.equal(s.node("auto-resume").hidden, false);
+	assert.equal(s.node("auto-archive").hidden, true);
+	assert.equal(s.bot.settings().automaticPurchases.accountId, null);
+	const stored = JSON.parse(s.storage.getItem(settingsKey));
+	assert.equal(stored.automaticPurchases.accountId, null);
+	assert.equal(stored.automaticPurchases.reserve, 12);
+	assert.equal(stored.drawingStrategy, "top-down");
+	assert.equal(stored.maxBatchSize, 13);
+	await s.node("auto-archive").events.click();
+	assert.deepEqual(purchaseLedger(s), ledger);
+	await assert.rejects(() => s.bot.buyEnergyCapacity(1), /suspendus après archivage/);
+	assert.deepEqual(s.purchases, []);
+	const restarted = await fixture({ energy: 0, capacity: 1290, balance: 810, ledger: JSON.stringify(ledger), settings: stored });
+	assert.equal(restarted.node("auto-uncertain").textContent, "50 Pixels");
+	assert.match(restarted.node("auto-archived").textContent, /attendu 244 Pixels \/ observé 810 Pixels/);
+	assert.equal(restarted.node("auto-resume").hidden, false);
+	const run = restarted.bot.start();
+	await flush();
+	assert.deepEqual(restarted.purchases, []);
+	assert.equal(restarted.node("auto-resume").disabled, true);
+	restarted.bot.stop();
+	await run;
+	await restarted.node("auto-resume").events.click();
+	assert.equal(restarted.confirmations.length, 1);
+	assert.deepEqual(restarted.purchases, []);
+	assert.equal(purchaseLedger(restarted).suspended, false);
+	assert.equal(purchaseLedger(restarted).spent, 15350);
+	assert.deepEqual(purchaseLedger(restarted).history, ledger.history);
+	assert.equal(restarted.bot.settings().automaticPurchases.accountId, 7);
+	const painting = restarted.bot.start();
+	await flush();
+	assert.equal(restarted.purchases.length, 1);
+	assert.equal(restarted.account.capacity, 1295);
+	assert.equal(restarted.account.balance, 760);
+	assert.equal(purchaseLedger(restarted).spent, 15400);
+	assert.equal(purchaseLedger(restarted).history[1].before, 1290);
+	assert.deepEqual(purchaseLedger(restarted).history[0], archived);
+	restarted.bot.stop();
+	await painting;
+});
+
+test("la migration v1.1.18 conserve toutes les écritures et réserve le coût incertain dans le plafond limité", async () => {
+	const previous = { type: "EnergyCapacity", amount: 1, balance: 1000, before: 1280, cost: 50,
+		accepted: true, httpStatus: 200, resolvedAt: 123, resolution: "confirmed", observation: { expected: 1285, observed: 1285 } };
+	const pending = { type: "EnergyCapacity", amount: 1, before: 1285, balance: 1470, cost: 50, accepted: false,
+		httpStatus: 0, startedAt: 456 };
+	const config = automatic(["EnergyCapacity"], { policy: "limited", limit: 15400 });
+	const s = await fixture({ energy: 0, capacity: 1290, balance: 810,
+		ledger: JSON.stringify({ spent: 15350, pending, history: [previous], retryAt: 1 }),
+		settings: { automaticPurchases: config } });
+	await s.node("auto-archive").events.click();
+	assert.equal(purchaseLedger(s).retryAt, 1);
+	assert.deepEqual(purchaseLedger(s).history[0], previous);
+	assert.equal(purchaseLedger(s).history[1].startedAt, 456);
+	assert.equal(purchaseLedger(s).history[1].httpStatus, 0);
+	await s.node("auto-resume").events.click();
+	const run = s.bot.start();
+	await flush();
+	assert.deepEqual(s.purchases, []);
+	assert.match(s.node("auto-message").textContent, /plafond cumulé/i);
+	s.bot.stop();
+	await run;
+	assert.equal(purchaseLedger(s).spent, 15350);
+	assert.equal(purchaseLedger(s).history.length, 2);
+});
+
+test("un refus explicite, une lecture invalide ou un résultat désormais confirmable ne permet pas l’archivage", async () => {
+	const base = { type: "EnergyCapacity", amount: 1, before: 1285, balance: 1470, cost: 50 };
+	for (const status of [401, 402, 403, 429, 500]) {
+		const pending = { ...base, httpStatus: status, accepted: false };
+		const journal = JSON.stringify({ spent: 15350, pending });
+		const s = await fixture({ capacity: 1290, balance: 810, ledger: journal });
+		assert.equal(s.node("auto-archive").hidden, true);
+		await s.node("auto-archive").events.click();
+		assert.equal(s.storage.getItem(settingsKey + "_purchases_7"), journal);
+		assert.equal(s.confirmations.length, 0);
+		assert.deepEqual(s.purchases, []);
+	}
+	const journal = JSON.stringify({ spent: 15350, pending: base });
+	const s = await fixture({ capacity: 1290, balance: 810, ledger: journal });
+	assert.equal(s.node("auto-archive").hidden, false);
+	s.account.status = 503;
+	await s.node("auto-archive").events.click();
+	assert.equal(s.storage.getItem(settingsKey + "_purchases_7"), journal);
+	s.account.status = 200;
+	s.account.id = 8;
+	await s.node("auto-archive").events.click();
+	assert.equal(s.storage.getItem(settingsKey + "_purchases_7"), journal);
+	const confirmed = await fixture({ capacity: 1290, balance: 244,
+		ledger: JSON.stringify({ spent: 15350, pending: { ...base, accepted: true } }) });
+	assert.equal(confirmed.node("auto-archive").hidden, true);
+	await confirmed.node("auto-archive").events.click();
+	assert.equal(purchaseLedger(confirmed).spent, 15350);
+	assert.ok(purchaseLedger(confirmed).pending);
+	assert.equal(confirmed.confirmations.length, 0);
+});
+
+test("l’archivage annulé, le verrou occupé et un changement de compte conservent la transaction", async () => {
+	const pending = { type: "EnergyCapacity", amount: 1, before: 1285, balance: 1470, cost: 50 };
+	const journal = JSON.stringify({ spent: 15350, pending });
+	const s = await fixture({ capacity: 1290, balance: 810, ledger: journal, allow: false });
+	await s.node("auto-archive").events.click();
+	assert.equal(s.confirmations.length, 1);
+	assert.equal(s.storage.getItem(settingsKey + "_purchases_7"), journal);
+	const release = s.holdPurchaseLock();
+	await s.node("auto-archive").events.click();
+	assert.match(s.node("auto-message").textContent, /déjà en cours/);
+	assert.equal(s.confirmations.length, 1);
+	release();
+	let finish;
+	s.account.delayedReads = [new Promise((resolve) => { finish = resolve; })];
+	const archive = s.node("auto-archive").events.click();
+	await flush();
+	s.setAccountId(8);
+	finish();
+	await archive;
+	assert.equal(s.confirmations.length, 1);
+	assert.equal(s.storage.getItem(settingsKey + "_purchases_7"), journal);
+	assert.equal(s.storage.getItem(settingsKey + "_purchases_8"), null);
+	assert.deepEqual(s.purchases, []);
+});
+
+test("la suspension survit à une autorisation obsolète et la reprise requiert un consentement distinct", async () => {
+	const pending = { type: "EnergyCapacity", amount: 1, before: 1285, balance: 1470, cost: 50 };
+	const config = automatic(["EnergyCapacity"]);
+	const first = await fixture({ capacity: 1290, balance: 810, ledger: JSON.stringify({ spent: 15350, pending }),
+		settings: { automaticPurchases: config } });
+	await first.node("auto-archive").events.click();
+	const archived = JSON.stringify(purchaseLedger(first));
+	// Un autre onglet peut encore avoir enregistré l’ancienne autorisation.
+	const s = await fixture({ energy: 0, capacity: 1290, balance: 810, ledger: archived, allow: false,
+		settings: { automaticPurchases: config } });
+	const run = s.bot.start();
+	await flush();
+	assert.deepEqual(s.purchases, []);
+	assert.match(s.node("auto-message").textContent, /réautorisation explicite/i);
+	await s.node("auto-resume").events.click();
+	assert.equal(s.confirmations.length, 0);
+	s.bot.stop();
+	await run;
+	await s.node("auto-resume").events.click();
+	assert.equal(s.confirmations.length, 1);
+	assert.equal(s.storage.getItem(settingsKey + "_purchases_7"), archived);
+	assert.deepEqual(s.purchases, []);
+});
+
+test("la réautorisation respecte le verrou, le délai serveur et les réglages partagés", async () => {
+	const pending = { type: "EnergyCapacity", amount: 1, before: 1285, balance: 1470, cost: 50 };
+	const retryAt = Date.now() + 60000;
+	const s = await fixture({ energy: 0, capacity: 1290, balance: 810,
+		ledger: JSON.stringify({ spent: 15350, pending, retryAt }), settings: { automaticPurchases: automatic(["EnergyCapacity"]) } });
+	await s.node("auto-archive").events.click();
+	const archived = JSON.stringify(purchaseLedger(s));
+	await s.node("auto-resume").events.click();
+	assert.equal(s.storage.getItem(settingsKey + "_purchases_7"), archived);
+	assert.equal(s.confirmations.length, 1);
+	s.elapse(61000);
+	const release = s.holdPurchaseLock();
+	await s.node("auto-resume").events.click();
+	assert.equal(s.storage.getItem(settingsKey + "_purchases_7"), archived);
+	assert.equal(s.confirmations.length, 1);
+	release();
+	const settingsFromOtherTab = JSON.parse(s.storage.getItem(settingsKey));
+	settingsFromOtherTab.drawingStrategy = "left-right";
+	s.storage.setItem(settingsKey, JSON.stringify(settingsFromOtherTab));
+	await s.node("auto-resume").events.click();
+	assert.equal(s.confirmations.length, 2);
+	assert.equal(purchaseLedger(s).suspended, false);
+	assert.equal(purchaseLedger(s).retryAt, retryAt);
+	assert.equal(JSON.parse(s.storage.getItem(settingsKey)).drawingStrategy, "left-right");
+	assert.deepEqual(s.purchases, []);
+});
+
+test("une recharge et la même couleur archivées restent protégées contre la répétition", async () => {
+	for (const type of ["Energy", "ExtraColor"]) {
+		const amount = type === "Energy" ? 1 : 0x123456;
+		const pending = { type, amount, before: type === "Energy" ? 0 : null, balance: 1470,
+			cost: type === "Energy" ? 10 : 100, httpStatus: 0 };
+		const s = await fixture({ energy: 0, capacity: 1290, balance: 810, pixels: 1,
+			template: new Uint8Array(type === "Energy" ? [255, 255, 255, 255] : [0x12, 0x34, 0x56, 255]),
+			ledger: JSON.stringify({ spent: 15350, pending }), settings: { automaticPurchases: automatic([type]) } });
+		await s.node("auto-archive").events.click();
+		await s.node("auto-resume").events.click();
+		if (type === "ExtraColor") await assert.rejects(() => s.bot.buyColor("#123456"), /pourrait répéter/);
+		const run = s.bot.start();
+		await flush();
+		assert.deepEqual(s.purchases, []);
+		assert.match(s.node("auto-message").textContent, /pourrait répéter/);
+		s.bot.stop();
+		await run;
+		assert.equal(purchaseLedger(s).history.length, 1);
+	}
+});
+
+test("un achat archivé sans effet durable ne peut être repris comme une nouvelle commande", async () => {
+	const pending = { type: "EnergyCapacity", amount: 1, before: 1285, balance: 1470, cost: 50, httpStatus: 0 };
+	const s = await fixture({ energy: 0, capacity: 1285, balance: 810, ledger: JSON.stringify({ spent: 15350, pending }),
+		settings: { automaticPurchases: automatic(["EnergyCapacity"]) } });
+	await s.node("auto-archive").events.click();
+	await s.node("auto-resume").events.click();
+	await assert.rejects(() => s.bot.buyEnergyCapacity(1), /pourrait répéter/);
+	const run = s.bot.start();
+	await flush();
+	assert.deepEqual(s.purchases, []);
+	assert.match(s.node("auto-message").textContent, /pourrait répéter/);
+	s.bot.stop();
+	await run;
+	assert.equal(purchaseLedger(s).history.length, 1);
+	assert.equal(purchaseLedger(s).pending, null);
+	assert.equal(purchaseLedger(s).spent, 15350);
+});
+
+test("une écriture impossible conserve l’achat en attente et interdit un nouvel envoi", async () => {
+	const pending = { type: "EnergyCapacity", amount: 1, before: 1285, balance: 1470, cost: 50 };
+	const journal = JSON.stringify({ spent: 15350, pending });
+	const s = await fixture({ energy: 0, capacity: 1290, balance: 810, ledger: journal,
+		settings: { automaticPurchases: automatic(["EnergyCapacity"]) } });
+	s.storage.purchaseWriteError = true;
+	await s.node("auto-archive").events.click();
+	assert.equal(s.storage.getItem(settingsKey + "_purchases_7"), journal);
+	assert.equal(s.bot.settings().automaticPurchases.accountId, null);
+	await assert.rejects(() => s.bot.buyEnergyCapacity(1), /reste à vérifier/);
+	assert.deepEqual(s.purchases, []);
 });
 
 test("l’absence d’un tarif exploitable bloque l’achat prioritaire", async () => {

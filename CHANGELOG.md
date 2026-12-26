@@ -1,5 +1,12 @@
 # Historique des versions
 
+## 1.1.19 · 2026-12-26
+
+- Archivage manuel des achats historiques au résultat indéterminé après lecture du compte et confirmation explicite.
+- Conservation de l’historique, des valeurs initiales, des observations et de la date de clôture. Dépenses confirmées et dépenses incertaines affichées séparément.
+- Révocation de l’autorisation et suspension persistante lors de l’archivage. Réautorisation distincte pour les futures opérations, avec protection des transactions archivées et prise en compte du coût incertain dans le plafond limité.
+- Reproduction du cas réel (capacité 1 285 → 1 290, solde 294 → 810 Pixels, 50 Pixels incertains) et neuf tests supplémentaires de migration, de persistance, de verrouillage et de refus réseau. Vérification du panneau après rechargement dans Edge avec un compte fictif.
+
 ## 1.1.18 · 2026-12-25
 
 - Audit du client public GeoPixels et vérification des tarifs, de la palette et des ressources du compte.
